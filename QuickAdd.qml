@@ -7,6 +7,7 @@ import qs.Commons as Commons
 import "Calendar.js" as Cal
 import "backends/Hey.js" as Hey
 import "backends/Google.js" as Google
+import "backends/Local.js" as Local
 
 // The quick-add card: the calendar panel's new-event form on its own, in
 // the middle of the screen, a shortcut away (Alt+Shift+Space by default).
@@ -35,7 +36,7 @@ Item {
   property bool wanted: false
 
   readonly property var sourceContext: ({ dir: Cal.localPath(Qt.resolvedUrl(".")) })
-  readonly property var sources: [heySource, googleSource]
+  readonly property var sources: [heySource, googleSource, localSource]
 
   function open(payload) {
     root.error = ""
@@ -110,7 +111,9 @@ Item {
       root.error = checked.error
       return
     }
-    var source = checked.request.source === "google" ? googleSource : (checked.request.source === "hey" ? heySource : null)
+    var source = null
+    for (var i = 0; i < root.sources.length; i++)
+      if (root.sources[i].sourceId === checked.request.source) { source = root.sources[i]; break }
     if (!source || !source.ready) {
       root.error = "Pick a calendar to put the event on."
       return
@@ -120,8 +123,8 @@ Item {
     if (source === heySource) {
       root.busy = writer.heyCreate(checked.request)
     } else {
-      var write = Google.writeCommand("create", checked.request, root.sourceContext)
-      root.busy = writer.run(Google, write.command, write.input)
+      var write = source.backend.writeCommand("create", checked.request, root.sourceContext)
+      root.busy = writer.run(source.backend, write.command, write.input)
     }
   }
 
@@ -149,6 +152,15 @@ Item {
     id: googleSource
     backend: Google
     enabled: root.wanted && Cal.settingOn(root.setting("googleEnabled", false), false)
+    context: root.sourceContext
+    readsWeeks: false
+    onUpdated: root.updateCalendars()
+  }
+
+  Source {
+    id: localSource
+    backend: Local
+    enabled: root.wanted && Cal.settingOn(root.setting("localEnabled", true), true)
     context: root.sourceContext
     readsWeeks: false
     onUpdated: root.updateCalendars()

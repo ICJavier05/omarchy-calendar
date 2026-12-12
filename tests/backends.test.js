@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict')
 const Google = require('../backends/Google.js')
 const Feeds = require('../backends/Feeds.js')
+const Local = require('../backends/Local.js')
 const Hey = require('../backends/Hey.js')
 const { spawnSync } = require('node:child_process')
 
@@ -159,6 +160,45 @@ test('feeds are read only, and no feeds is nothing to say', () => {
   assert.equal(Feeds.probe('{"ok":true,"feeds":2}').mode, 'ics')
   const listed = Feeds.parseList('[{"id":"f0123456789abcdef","name":"Holidays","host":"example.com"},{"id":"bad"}]')
   assert.deepEqual(listed, [{ id: 'f0123456789abcdef', name: 'Holidays', color: '', host: 'example.com' }])
+})
+
+test('Local writes carry what was typed on stdin, never in the command', () => {
+  assert.equal(Local.info.capabilities.create, true)
+  assert.equal(Local.info.capabilities.edit, true)
+  assert.equal(Local.info.capabilities.delete, true)
+  assert.equal(Local.info.capabilities.clearsReminders, true)
+  const create = Local.writeCommand('create', { title: privateText, location: privateText, date: '2026-10-19', calendarId: 'g0123456789abcdef' }, context)
+  assert.ok(!create.command.join('\n').includes(privateText))
+  assert.equal(JSON.parse(create.input).request.title, privateText)
+  assert.deepEqual(create.command.slice(-3), ['-I', '/plugins/omacal/backends/local.py', 'write'])
+
+  const edit = Local.writeCommand('edit', { event: { seriesId: 'u1@omacal.local', title: privateText, calendarId: 'g0123456789abcdef' },
+    scope: 'all', changes: { title: privateText } }, context)
+  assert.ok(!edit.command.join('\n').includes(privateText))
+  assert.equal(JSON.parse(edit.input).request.event.title, undefined)
+  assert.equal(JSON.parse(edit.input).request.changes.title, privateText)
+
+  const addGroup = Local.addGroupCommand(privateText, context)
+  assert.ok(!addGroup.command.join('\n').includes(privateText))
+  assert.equal(JSON.parse(addGroup.input).name, privateText)
+  const renameGroup = Local.renameGroupCommand('g0123456789abcdef', privateText, context)
+  assert.ok(!renameGroup.command.join('\n').includes(privateText))
+  assert.equal(JSON.parse(renameGroup.input).id, 'g0123456789abcdef')
+  assert.deepEqual(Local.renameGroupCommand('../../bad', privateText, context).command, [])
+  assert.deepEqual(Local.removeGroupCommand('g0123456789abcdef', context).command.slice(-2), ['remove-group', 'g0123456789abcdef'])
+  assert.deepEqual(Local.removeGroupCommand('../../bad', context).command, [])
+})
+
+test('Local answers, list parsing and delete checks follow backend contract', () => {
+  assert.deepEqual(Local.probe('{"ok":true,"groups":3}\n'), { mode: 'local', version: '', account: '', error: '' })
+  assert.ok(Local.probe('Traceback').error)
+  assert.deepEqual(Local.writeResult(0, '{"ok":true,"message":"Event created"}'), { ok: true, message: 'Event created' })
+  assert.equal(Local.writeResult(1, '{"ok":false,"error":"Keep at least one local group."}').message, 'Keep at least one local group.')
+  assert.equal(Local.writeResult(124, '').ok, false)
+  assert.ok(Local.canDelete({ seriesId: 'u1@omacal.local', calendarId: 'g0123456789abcdef', recurring: false }))
+  assert.ok(!Local.canDelete({ seriesId: 'u1@omacal.local', calendarId: 'g0123456789abcdef', recurring: true }))
+  assert.deepEqual(Local.parseList('[{"id":"g0123456789abcdef","name":"Trabajo","color":"orange"},{"id":"bad"}]'),
+    [{ id: 'g0123456789abcdef', name: 'Trabajo', color: 'orange' }])
 })
 
 console.log(`ok backends [${process.env.TZ || 'local'}]: ${count} cases`)

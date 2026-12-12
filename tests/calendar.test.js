@@ -736,6 +736,11 @@ test("hiding a calendar by key leaves another service's calendar of the same nam
   var byName = Hey.parseHiddenCalendars("work")
   assert.ok(Hey.isHidden(calendars[0], byName) && Hey.isHidden(calendars[1], byName))
   assert.deepStrictEqual(Hey.toggleHidden(byName, calendars[0], calendars), ["google:w@example.com"])
+  // A local group and a feed with the same name hide independently by key.
+  var sameName = [{ key: "feeds:f0123456789abcdef", name: "Universidad" }, { key: "local:g0123456789abcdef", name: "Universidad" }]
+  var hiddenFeed = Hey.toggleHidden([], sameName[0], sameName)
+  assert.deepStrictEqual(Hey.parseHiddenCalendars(hiddenFeed.join(", ")), ["feeds:f0123456789abcdef"])
+  assert.ok(Hey.isHidden(sameName[0], hiddenFeed) && !Hey.isHidden(sameName[1], hiddenFeed))
 })
 
 test("the pills group calendars under their service, Maybe last within HEY's", function() {

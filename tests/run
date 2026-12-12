@@ -14,6 +14,7 @@ for tz in UTC America/Los_Angeles Europe/Berlin Asia/Tokyo Pacific/Kiritimati; d
   TZ=$tz node time-zones.test.js
   TZ=$tz /usr/bin/python3 -I -B test_google.py
   TZ=$tz /usr/bin/python3 -I -B test_feeds.py
+  TZ=$tz /usr/bin/python3 -I -B test_local.py
 done
 
 # LabelWeight reaches into Omarchy's WidgetButton, so check it against the

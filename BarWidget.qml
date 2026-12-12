@@ -10,6 +10,7 @@ import "Calendar.js" as Cal
 import "backends/Hey.js" as Hey
 import "backends/Google.js" as Google
 import "backends/Feeds.js" as Feeds
+import "backends/Local.js" as Local
 import "backends/HeyApi.js" as Api
 
 // Date/time label for the bar, and the host for the calendar popup.
@@ -80,6 +81,7 @@ BarWidget {
   readonly property bool heyEnabled: Cal.settingOn(setting("heyEnabled", true), true)
   readonly property bool googleEnabled: Cal.settingOn(setting("googleEnabled", false), false)
   readonly property bool feedsEnabled: Cal.settingOn(setting("feedsEnabled", true), true)
+  readonly property bool localEnabled: Cal.settingOn(setting("localEnabled", true), true)
   // Where the plugin is, for the backends that run a helper next to their
   // file.
   readonly property var sourceContext: ({ dir: Cal.localPath(Qt.resolvedUrl(".")) })
@@ -118,7 +120,18 @@ BarWidget {
     onUpdated: root.sourceUpdated()
   }
 
-  readonly property var sources: [heySource, googleSource, feedSource]
+  Source {
+    id: localSource
+    backend: Local
+    enabled: root.localEnabled
+    context: root.sourceContext
+    refreshIntervalSec: root.refreshIntervalSec
+    liveSync: root.liveSync
+    keepWeeks: root.baseWeeks().concat(root.visibleWeeks)
+    onUpdated: root.sourceUpdated()
+  }
+
+  readonly property var sources: [heySource, googleSource, feedSource, localSource]
   // Bumped whenever a source changes, so the bindings below that walk the
   // sources are read again.
   property int sourcesRevision: 0

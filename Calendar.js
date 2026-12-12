@@ -627,7 +627,7 @@ function mergeWeeks(cache) {
 // write it, hiding that one calendar), and names typed by hand ("Todoist",
 // hiding every calendar of that name, whatever the service). Names are
 // matched without case; keys exactly.
-var hiddenKeyPattern = /^(hey|google|feeds):\S/
+var hiddenKeyPattern = /^(hey|google|feeds|local):\S/
 
 function parseHiddenCalendars(value) {
   var list = Array.isArray(value) ? value : String(value || "").split(",")

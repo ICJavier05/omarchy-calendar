@@ -6,6 +6,7 @@ import qs.Ui
 import "Calendar.js" as Cal
 import "Places.js" as Places
 import "backends/Feeds.js" as Feeds
+import "backends/Local.js" as Local
 
 // Calendar for Omarchy's settings, inside the panel. Omarchy keeps a widget's
 // schema but draws no settings screen for it yet, so this is where they are
@@ -90,6 +91,11 @@ FocusScope {
   property var feeds: []
   property string feedError: ""
   property string feedNote: ""
+  property var groups: []
+  property string groupError: ""
+  property string groupNote: ""
+  property string renamingGroupId: ""
+  property string confirmingGroupId: ""
 
   // What a service's switch says under it: as whom it is read, or what is
   // wrong, or how to set it up.
@@ -146,7 +152,177 @@ FocusScope {
     if (root.host && typeof root.host.reloadSource === "function") root.host.reloadSource("feeds")
   }
 
-  onVisibleChanged: if (visible) loadFeeds()
+  onVisibleChanged: if (visible) {
+    root.renamingGroupId = ""
+    root.confirmingGroupId = ""
+    loadFeeds()
+    loadGroups()
+  }
+
+  function loadGroups() {
+    if (!root.loadsFeeds || groupLister.running) return
+    groupLister.command = Local.listCommand(root.feedContext)
+    groupLister.running = true
+  }
+
+  function validGroupName(raw, excludeId) {
+    var trimmed = String(raw || "").replace(/^\s+|\s+$/g, "")
+    if (trimmed === "") {
+      root.groupError = "Give the group a name."
+      return ""
+    }
+    if (trimmed.length > 128) {
+      root.groupError = "Group name is too long (maximum 128 characters)."
+      return ""
+    }
+    var lower = trimmed.toLowerCase()
+    for (var i = 0; i < root.groups.length; i++) {
+      if (root.groups[i].id !== excludeId && String(root.groups[i].name).toLowerCase() === lower) {
+        root.groupError = "A group named \"" + trimmed + "\" already exists."
+        return ""
+      }
+    }
+    return trimmed
+  }
+
+  function addGroup() {
+    if (groupWriter.running) return
+    var name = validGroupName(groupNameField.text, "")
+    if (name === "") return
+    root.groupError = ""
+    root.groupNote = ""
+    root.renamingGroupId = ""
+    root.confirmingGroupId = ""
+    var write = Local.addGroupCommand(name, root.feedContext)
+    groupWriter.run(write.command, write.input)
+  }
+
+  function startRenameGroup(id) {
+    root.groupError = ""
+    root.groupNote = ""
+    root.confirmingGroupId = ""
+    root.renamingGroupId = id
+  }
+
+  function cancelRenameGroup() {
+    root.renamingGroupId = ""
+    root.groupError = ""
+  }
+
+  function renameGroup(id, rawName) {
+    if (groupWriter.running) return
+    var name = validGroupName(rawName, id)
+    if (name === "") return
+    for (var i = 0; i < root.groups.length; i++) {
+      if (root.groups[i].id === id && root.groups[i].name === name) {
+        cancelRenameGroup()
+        return
+      }
+    }
+    root.groupError = ""
+    root.groupNote = ""
+    var write = Local.renameGroupCommand(id, name, root.feedContext)
+    if (write.command.length === 0) return
+    groupWriter.run(write.command, write.input)
+  }
+
+  function askRemoveGroup(id) {
+    if (root.groups.length <= 1) {
+      root.groupError = "Keep at least one local group."
+      return
+    }
+    root.groupError = ""
+    root.groupNote = ""
+    root.renamingGroupId = ""
+    root.confirmingGroupId = id
+  }
+
+  function cancelRemoveGroup() {
+    root.confirmingGroupId = ""
+    root.groupError = ""
+  }
+
+  function removeGroup(id) {
+    if (groupWriter.running) return
+    if (root.groups.length <= 1) {
+      root.confirmingGroupId = ""
+      root.groupError = "Keep at least one local group."
+      return
+    }
+    var write = Local.removeGroupCommand(id, root.feedContext)
+    if (write.command.length === 0) return
+    root.groupError = ""
+    root.groupNote = ""
+    groupWriter.run(write.command, write.input)
+  }
+
+  function groupChangeFinished(ok, message) {
+    if (ok) {
+      groupNameField.text = ""
+      root.renamingGroupId = ""
+      root.confirmingGroupId = ""
+      root.groupNote = message
+    } else {
+      root.groupNote = ""
+    }
+    root.groupError = ok ? "" : message
+    loadGroups()
+    if (root.host && typeof root.host.reloadSource === "function") root.host.reloadSource("local")
+  }
+
+  Process {
+    id: groupLister
+    running: false
+    command: []
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var parsed = Local.parseList(text)
+        if (parsed !== null) root.groups = parsed
+      }
+    }
+  }
+
+  Process {
+    id: groupWriter
+    running: false
+    command: []
+    property string input: ""
+    property bool answered: false
+    property var output: null
+    stdinEnabled: true
+    function run(argv, text) {
+      answered = false
+      output = null
+      input = text
+      command = argv
+      stdinEnabled = true
+      running = true
+    }
+    onStarted: {
+      if (input !== "") write(input)
+      input = ""
+      stdinEnabled = false
+    }
+    stdout: StdioCollector {
+      onStreamFinished: groupWriter.output = text
+    }
+    onExited: function(code) {
+      groupAnswer.code = code
+      groupAnswer.restart()
+    }
+  }
+
+  Timer {
+    id: groupAnswer
+    property int code: 0
+    interval: 150
+    onTriggered: {
+      if (groupWriter.answered) return
+      groupWriter.answered = true
+      var result = Local.writeResult(code, groupWriter.output === null ? "" : groupWriter.output)
+      root.groupChangeFinished(result.ok, result.message)
+    }
+  }
 
   Process {
     id: feedLister
@@ -322,6 +498,222 @@ FocusScope {
       foreground: root.foreground
       fontFamily: root.fontFamily
       onClicked: root.save("googleEnabled", !checked)
+    }
+
+    Toggle {
+      width: parent.width
+      label: "Local calendars"
+      description: root.sourceNote("local", "Writable local calendar groups stored in ~/.config/omacal/local/.")
+      checked: Cal.settingOn(root.value("localEnabled", true), true)
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      onClicked: root.save("localEnabled", !checked)
+    }
+
+    Label { text: "LOCAL GROUPS" }
+
+    Repeater {
+      model: root.groups
+
+      Item {
+        id: groupRow
+        required property var modelData
+        readonly property bool renaming: root.renamingGroupId === modelData.id
+        readonly property bool confirming: root.confirmingGroupId === modelData.id
+        width: settingsColumn.width
+        height: renaming
+          ? Math.max(groupRenameField.implicitHeight, groupSaveBtn.implicitHeight)
+          : (confirming
+            ? Math.max(groupConfirmText.implicitHeight, groupConfirmDelete.implicitHeight)
+            : Math.max(groupPill.height, groupRenameBtn.implicitHeight))
+
+        Rectangle {
+          id: groupPill
+          visible: !groupRow.renaming && !groupRow.confirming
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          width: groupPillName.implicitWidth + Style.space(20)
+          height: groupPillName.implicitHeight + Style.space(8)
+          radius: height / 2
+          color: Cal.calendarColor(groupRow.modelData.color, Commons.Color.accent)
+
+          Text {
+            id: groupPillName
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: groupRow.modelData.name
+            color: Cal.calendarInk
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Button {
+          id: groupRenameBtn
+          visible: !groupRow.renaming && !groupRow.confirming
+          anchors.right: groupRemoveBtn.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Rename"
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.startRenameGroup(groupRow.modelData.id)
+        }
+
+        Button {
+          id: groupRemoveBtn
+          visible: !groupRow.renaming && !groupRow.confirming
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Remove"
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.askRemoveGroup(groupRow.modelData.id)
+        }
+
+        KeyField {
+          id: groupRenameField
+          visible: groupRow.renaming
+          anchors.left: parent.left
+          anchors.right: groupSaveBtn.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          maximumLength: 128
+          placeholderText: "Group name"
+          foreground: root.foreground
+          font.family: root.fontFamily
+          onVisibleChanged: if (visible) {
+            text = groupRow.modelData.name
+            Qt.callLater(function() {
+              selectAll()
+              forceActiveFocus()
+            })
+          }
+          onAccepted: root.renameGroup(groupRow.modelData.id, text)
+          keyHandler: function(event) {
+            if (event.key === Qt.Key_Escape) {
+              root.cancelRenameGroup()
+              event.accepted = true
+            }
+          }
+        }
+
+        Button {
+          id: groupSaveBtn
+          visible: groupRow.renaming
+          anchors.right: groupCancelRenameBtn.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Save"
+          bordered: true
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.renameGroup(groupRow.modelData.id, groupRenameField.text)
+        }
+
+        Button {
+          id: groupCancelRenameBtn
+          visible: groupRow.renaming
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Cancel"
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.cancelRenameGroup()
+        }
+
+        Text {
+          id: groupConfirmText
+          visible: groupRow.confirming
+          anchors.left: parent.left
+          anchors.right: groupKeepBtn.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          text: "Delete \"" + groupRow.modelData.name + "\" and all its events?"
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Button {
+          id: groupKeepBtn
+          visible: groupRow.confirming
+          anchors.right: groupConfirmDelete.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Keep"
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.cancelRemoveGroup()
+        }
+
+        Button {
+          id: groupConfirmDelete
+          visible: groupRow.confirming
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Delete"
+          bordered: true
+          focusable: true
+          enabled: !groupWriter.running
+          foreground: root.foreground
+          accent: Commons.Color.urgent
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.removeGroup(groupRow.modelData.id)
+        }
+      }
+    }
+
+    Row {
+      spacing: Style.space(8)
+
+      KeyField {
+        id: groupNameField
+        width: Style.space(220)
+        maximumLength: 128
+        placeholderText: "New group name"
+        foreground: root.foreground
+        font.family: root.fontFamily
+        onAccepted: if (text !== "") root.addGroup()
+        keyHandler: function(event) { if (event.key === Qt.Key_Escape) { root.closed(); event.accepted = true } }
+      }
+
+      Button {
+        anchors.verticalCenter: parent.verticalCenter
+        text: "Add"
+        bordered: true
+        focusable: true
+        enabled: groupNameField.text.replace(/^\s+|\s+$/g, "") !== "" && !groupWriter.running
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.bodySmall
+        onClicked: root.addGroup()
+      }
+    }
+
+    Note {
+      text: root.groupError !== "" ? root.groupError
+        : (root.groupNote !== "" ? root.groupNote
+          : "Local writable groups stored in ~/.config/omacal/local/ (mode 600). Deleting a group removes the group and all its events.")
+      color: root.groupError !== "" ? Commons.Color.urgent : Qt.darker(root.foreground, 1.8)
     }
 
     Label { text: "CALENDAR FEEDS" }

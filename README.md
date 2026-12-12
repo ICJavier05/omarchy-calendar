@@ -185,6 +185,27 @@ and yearly rules, with their days, counts, end dates, removed days and single
 days moved or cancelled, in the time zone each event names (Windows zone names
 too, as Outlook writes them).
 
+### Local calendars
+
+Calendar for Omarchy also ships writable **Local** calendar groups so you can
+create, edit, move and delete manual events directly from the panel or the
+quick-add card without editing any files by hand.
+
+- **Storage**: group metadata lives in `~/.config/omacal/local.json`, and each
+  group stores its events in `~/.config/omacal/local/<id>.ics` (mode `600`,
+  written atomically).
+- **Seed groups**: on first run, three empty groups are created:
+  `Universidad`, `Trabajo`, and `Personal`.
+- **Managing groups**: in **Settings** (`S`) under **Local groups**, you can
+  add groups, rename a group inline (keeping its id, color and events), or
+  remove a group with confirmation. Removing a group deletes both the group and
+  all its events; the last remaining group cannot be removed.
+- **Coexistence with feeds**: if you have a read-only feed with the same name
+  (configured in `~/.config/omacal/feeds.json`),
+  that feed and its source `.ics` file are never modified. The local group
+  `Universidad` appears separately under **Local** with its own color, and you
+  can rename the local group or hide either calendar independently in Settings.
+
 ## Install
 
 Review the source first: Omarchy plugins run as unsandboxed code inside the
@@ -254,6 +275,13 @@ through that file or its stdin. Settings and the panel know a feed by an id
 and its host name. What a feed served is kept for two minutes in
 `$XDG_RUNTIME_DIR/omacal/feeds`, readable only by you and cleared at
 logout, and asked for again with its ETag after that.
+
+### Local
+
+`backends/local.py` runs on `/usr/bin/python3 -I` using the standard library
+only. It keeps the group registry in `~/.config/omacal/local.json` and one
+iCalendar file per group in `~/.config/omacal/local/<id>.ics`, mode 600,
+updated atomically. Titles, locations and group names arrive on stdin.
 
 ### Everywhere
 
@@ -334,6 +362,7 @@ at once, so it can be edited there too, or set from a terminal with
 | `heyEnabled` | `true` | Read HEY. |
 | `googleEnabled` | `false` | Read and write Google Calendar through gws. |
 | `feedsEnabled` | `true` | Read the calendar feeds, when there are any. |
+| `localEnabled` | `true` | Read and write local calendar groups (`~/.config/omacal/local/`). |
 | `notifications` | `true` | Show event reminders as notifications. |
 | `quickAddShortcut` | `ALT + SHIFT + SPACE` | Opens the quick-add card. Empty turns it off. |
 | `alertLeadMinutes` | `15` | How early the bar names an event that has no reminders, and what counts as "about to start". |
