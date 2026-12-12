@@ -1,5 +1,7 @@
 # Calendar for Omarchy
 
+> **Fork & AI notice:** This is a modified fork of [crmne/omarchy-calendar](https://github.com/crmne/omarchy-calendar) by [Carmine Paolino](https://github.com/crmne) (original MIT license preserved). The additional features in this fork (local `.ics` file feeds and local writable calendar groups) were developed with AI assistance.
+
 Omarchy's stock clock and calendar, exactly as it ships, with your calendars
 laid over it: [HEY](https://hey.com), Google Calendar, and any calendar
 published as an `.ics` feed, side by side (see [Calendars](#calendars)).
@@ -212,7 +214,7 @@ Review the source first: Omarchy plugins run as unsandboxed code inside the
 shell.
 
 ```bash
-omarchy plugin add https://github.com/crmne/omarchy-calendar.git --enable
+omarchy plugin add https://github.com/ICJavier05/omarchy-calendar.git --enable
 omarchy plugin disable omarchy.clock
 ```
 
