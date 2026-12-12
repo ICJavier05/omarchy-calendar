@@ -57,11 +57,16 @@ class Failure(Exception):
 
 
 # The tests serve feeds from this machine over plain HTTP; nothing else is
-# ever read without TLS.
+# ever read without TLS. A file:// address reads a local .ics from this
+# machine, read-only.
 LOOPBACK = os.environ.get("OMACAL_TEST_LOOPBACK") == "1"
 
 
 def allowed_url(url):
+    if url.lower().startswith("file://"):
+        parts = urllib.parse.urlsplit(url)
+        return parts.hostname in ("", None, "localhost") and not parts.username and not parts.password \
+            and parts.path.lower().endswith(".ics")
     return url.startswith("https://") or (LOOPBACK and url.startswith("http://127.0.0.1:"))
 
 
@@ -113,7 +118,7 @@ def load_feeds():
     out = []
     for feed in feeds if isinstance(feeds, list) else []:
         if isinstance(feed, dict) and isinstance(feed.get("url"), str) and allowed_url(feed["url"]):
-            out.append({"url": feed["url"], "name": str(feed.get("name") or "")[:128] or host_of(feed["url"]),
+            out.append({"url": feed["url"], "name": str(feed.get("name") or "")[:128] or host_of(feed["url"]) or base_name(feed["url"]),
                         "color": str(feed.get("color") or "")[:32]})
     return out[:MAX_FEEDS]
 
@@ -144,14 +149,27 @@ def host_of(url):
     return urllib.parse.urlsplit(url).hostname or ""
 
 
+def base_name(url):
+    """A local feed's file name, for a feed that gives itself no name."""
+    if not url.lower().startswith("file://"):
+        return ""
+    return os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(url).path)) or "Calendar"
+
+
 def normalized_url(text):
     url = str(text or "").strip()
+    if not url or re.search(r"[\s\"'<>\\]", url):
+        raise Failure("That is not an https://, webcal:// calendar address or a local .ics file.")
     if url.lower().startswith("webcal://"):
         url = "https://" + url[len("webcal://"):]
+    # A local .ics file, as an absolute or ~/ path or a file:// address.
+    if not re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", url):
+        url = "file://" + urllib.parse.quote(os.path.abspath(os.path.expanduser(url)))
     parts = urllib.parse.urlsplit(url)
-    if not allowed_url(url) or not parts.hostname or parts.username or parts.password \
-            or re.search(r"[\s\"'<>\\]", url):
-        raise Failure("That is not an https:// or webcal:// calendar address.")
+    if not allowed_url(url):
+        raise Failure("That is not an https://, webcal:// calendar address or a local .ics file.")
+    if not url.lower().startswith("file://") and (not parts.hostname or parts.username or parts.password):
+        raise Failure("That is not an https://, webcal:// calendar address or a local .ics file.")
     return url
 
 
@@ -223,8 +241,25 @@ def write_cached(name, body, meta):
                 pass
 
 
+def read_local(feed):
+    """A file:// feed's body, read-only, checked like a served feed."""
+    try:
+        with open(urllib.parse.unquote(urllib.parse.urlsplit(feed["url"]).path), "rb") as handle:
+            body = handle.read(FEED_LIMIT + 1)
+    except (OSError, ValueError):
+        raise Failure("“%s” could not be read." % feed["name"]) from None
+    if len(body) > FEED_LIMIT:
+        raise Failure("“%s” is larger than Calendar for Omarchy will read." % feed["name"])
+    if b"BEGIN:VCALENDAR" not in body[:4096].upper():
+        raise Failure("“%s” is not a calendar feed." % feed["name"])
+    return body
+
+
 def fetch(feed, fresh_seconds=FRESH_SECONDS):
     name = feed["id"]
+    if feed["url"].lower().startswith("file://"):
+        # A local file is re-read each time; no HTTP cache to go stale.
+        return read_local(feed)
     cached, meta = read_cached(name)
     if cached is not None and time.time() - float(meta.get("at", 0)) < fresh_seconds:
         return cached
@@ -862,7 +897,7 @@ def add(request):
     if len(feeds) >= MAX_FEEDS:
         raise Failure("Calendar for Omarchy reads up to %d feeds." % MAX_FEEDS)
     name = str(request.get("name") or "").strip()[:128]
-    feed = {"url": url, "name": name or host_of(url), "color": ""}
+    feed = {"url": url, "name": name or host_of(url) or base_name(url), "color": ""}
     body = fetch(dict(feed, id=feed_id(url)), fresh_seconds=0)
     if not name:
         # The feed's own name, when it gives one.

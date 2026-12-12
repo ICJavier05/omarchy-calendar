@@ -115,7 +115,7 @@ FocusScope {
     if (feedWriter.running) return
     var url = feedUrlField.text.replace(/^\s+|\s+$/g, "")
     if (!Feeds.isFeedAddress(url)) {
-      root.feedError = "Paste a calendar address that starts with https:// or webcal://."
+      root.feedError = "Paste a calendar address (https://, webcal://) or a local .ics file."
       return
     }
     root.feedError = ""
@@ -399,7 +399,7 @@ FocusScope {
         id: feedUrlField
         width: Style.space(200)
         password: true
-        placeholderText: "webcal:// or https:// address"
+        placeholderText: "https/webcal address or local .ics file"
         foreground: root.foreground
         font.family: root.fontFamily
         onAccepted: if (text !== "") root.addFeed()

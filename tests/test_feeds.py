@@ -188,6 +188,25 @@ class FeedList(unittest.TestCase):
         self.assertRegex(identifier, r"^f[0-9a-f]{16}$")
         self.assertNotIn("secret", identifier)
 
+    def test_a_local_ics_file_is_a_feed(self):
+        path = os.path.join(self.home.name, "events.ics")
+        with open(path, "w") as handle:
+            handle.write(calendar(["UID:local", "DTSTAMP:20260101T000000Z",
+                                   "DTSTART;VALUE=DATE:20260923", "DTEND;VALUE=DATE:20260924", "SUMMARY:Local event"]))
+        url = "file://" + path
+        self.assertTrue(feeds.allowed_url(url))
+        self.assertEqual(feeds.normalized_url(path), url)          # a bare path becomes file://
+        self.assertEqual(feeds.normalized_url(url), url)
+        body = feeds.fetch(dict(FEED, url=url, name="Local"), fresh_seconds=0)
+        self.assertIn(b"SUMMARY:Local event", body)
+        for bad in ("file:///etc/passwd", "file://" + self.home.name, os.path.join(self.home.name, "notes.txt")):
+            with self.assertRaises(feeds.Failure):
+                feeds.normalized_url(bad)
+        not_calendar = os.path.join(self.home.name, "empty.ics")
+        open(not_calendar, "w").close()
+        with self.assertRaises(feeds.Failure):
+            feeds.fetch(dict(FEED, url="file://" + not_calendar, name="Empty"), fresh_seconds=0)
+
 
 class Redirects(unittest.TestCase):
     class Body:

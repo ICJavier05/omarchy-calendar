@@ -103,9 +103,13 @@ function removeCommand(id, context) {
   return { command: /^f[0-9a-f]{16}$/.test(String(id)) ? helper(context, "remove", [String(id)]) : [], input: "" }
 }
 
-// "webcal://" and "https://" addresses are feeds.
+// "webcal://" and "https://" addresses are feeds, as are local .ics files
+// (a file:// address or an absolute or ~/ path).
 function isFeedAddress(text) {
-  return /^(https|webcal):\/\/[^\s"'<>\\]+$/i.test(String(text || "").replace(/^\s+|\s+$/g, ""))
+  var url = String(text || "").replace(/^\s+|\s+$/g, "")
+  if (/^(https|webcal):\/\/[^\s"'<>\\]+$/i.test(url)) return true
+  if (/^file:\/\/[^\s"'<>\\]+\.ics$/i.test(url)) return true
+  return /^[\/~][^\s"'<>\\]*\.ics$/i.test(url)
 }
 
 function canDelete() {

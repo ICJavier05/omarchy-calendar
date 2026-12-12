@@ -168,6 +168,11 @@ Any calendar published as an iCalendar address can be added under
 address and, optionally, a name (the feed's own name otherwise). Feeds are
 read only.
 
+**A local `.ics` file** works too: paste a `file://` address or an
+absolute or `~/` path to the file (for example
+`~/Documents/eventos.ics`), no name needed. It is read-only and read
+fresh on each refresh, nothing is copied.
+
 - **Google**: a calendar's *Settings and sharing* → *Secret address in iCal
   format*. This needs no gws, but cannot be written to.
 - **iCloud**: share a calendar as a *Public Calendar* and copy its link.
@@ -240,8 +245,9 @@ before making it.
 
 ### Feeds
 
-`backends/feeds.py`, the same way, fetches each feed over HTTPS (following
-redirects only to HTTPS) and parses it itself. A feed's address is a
+`backends/feeds.py`, the same way, fetches each remote feed over HTTPS
+(following redirects only to HTTPS) and parses it itself; a `file://`
+address reads a `.ics` from this machine, read-only. A feed's address is a
 password for its calendar, so the list is kept in
 `~/.config/omacal/feeds.json`, mode 600, and reaches the helper only
 through that file or its stdin. Settings and the panel know a feed by an id
