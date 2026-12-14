@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -360,6 +361,191 @@ class CliMain(LocalTestBase):
         ):
             with self.assertRaises(local_mod.Failure):
                 local_mod.add_group({"name": "Bad-" + str(abs(hash(bad))), "path": bad})
+
+    def test_custom_ics_preserves_unrelated_components_and_event_fields(self):
+        groups = local_mod.ensure_store()
+        uni = groups[0]
+        rich_path = os.path.join(self.home.name, "rich.ics")
+        rich_ics = (
+            "BEGIN:VCALENDAR\r\n"
+            "VERSION:2.0\r\n"
+            "PRODID:-//External//Cal//EN\r\n"
+            "X-WR-CALNAME:Rich External\r\n"
+            "BEGIN:VTIMEZONE\r\n"
+            "TZID:Europe/Berlin\r\n"
+            "BEGIN:STANDARD\r\n"
+            "DTSTART:19701025T030000\r\n"
+            "TZOFFSETFROM:+0200\r\n"
+            "TZOFFSETTO:+0100\r\n"
+            "END:STANDARD\r\n"
+            "END:VTIMEZONE\r\n"
+            "BEGIN:VEVENT\r\n"
+            "UID:rec-1@example.com\r\n"
+            "DTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;TZID=Europe/Berlin:20261019T180000\r\n"
+            "DTEND;TZID=Europe/Berlin:20261019T190000\r\n"
+            "RRULE:FREQ=WEEKLY;COUNT=3\r\n"
+            "SUMMARY:Standup\r\n"
+            "DESCRIPTION:Weekly sync notes\r\n"
+            "ATTENDEE;CN=Alex:mailto:alex@example.com\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\n"
+            "UID:plain-1@example.com\r\n"
+            "DTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261020\r\n"
+            "DTEND;VALUE=DATE:20261021\r\n"
+            "SUMMARY:Workshop\r\n"
+            "DESCRIPTION:Bring laptop\\, power brick\r\n"
+            "ATTENDEE;CN=Sam:mailto:sam@example.com\r\n"
+            "URL:https://example.com/workshop\r\n"
+            "X-CUSTOM-PROP:keep-me\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VTODO\r\n"
+            "UID:todo-1@example.com\r\n"
+            "SUMMARY:Prepare slides\r\n"
+            "END:VTODO\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        with open(rich_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(rich_ics)
+
+        local_mod.add_group({"name": "External", "path": rich_path})
+        groups = local_mod.ensure_store()
+        ext = next(g for g in groups if g["name"] == "External")
+
+        weeks = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"]
+        rec = next(e for e in weeks if e["id"] == "rec-1@example.com")
+        self.assertTrue(rec["recurring"])
+        self.assertFalse(rec["editable"])
+        plain = next(e for e in weeks if e["id"] == "plain-1@example.com")
+        self.assertFalse(plain["recurring"])
+        self.assertTrue(plain["editable"])
+
+        # Recurring events cannot be edited or deleted locally
+        with self.assertRaises(local_mod.Failure):
+            local_mod.edit(groups, {"event": {"seriesId": "rec-1@example.com", "calendarId": ext["id"]}, "changes": {"title": "Changed"}})
+        with self.assertRaises(local_mod.Failure):
+            local_mod.delete(groups, {"event": {"seriesId": "rec-1@example.com", "calendarId": ext["id"]}})
+
+        # Creating a new event preserves headers, VTIMEZONE, VTODO, RRULE, and extra VEVENT fields
+        local_mod.create(groups, {
+            "title": "Added",
+            "date": "2026-10-22",
+            "allDay": True,
+            "calendarId": ext["id"],
+        })
+        with open(rich_path, "r", encoding="utf-8") as handle:
+            after_create = handle.read()
+        for expected in (
+            "X-WR-CALNAME:Rich External",
+            "BEGIN:VTIMEZONE",
+            "TZID:Europe/Berlin",
+            "RRULE:FREQ=WEEKLY;COUNT=3",
+            "DESCRIPTION:Weekly sync notes",
+            "ATTENDEE;CN=Alex:mailto:alex@example.com",
+            "DESCRIPTION:Bring laptop\\, power brick",
+            "ATTENDEE;CN=Sam:mailto:sam@example.com",
+            "URL:https://example.com/workshop",
+            "X-CUSTOM-PROP:keep-me",
+            "BEGIN:VTODO",
+            "SUMMARY:Prepare slides",
+            "SUMMARY:Added",
+        ):
+            self.assertIn(expected, after_create)
+
+        # Editing and moving plain-1 preserves all unmanaged properties on plain-1
+        local_mod.edit(groups, {
+            "event": {"seriesId": "plain-1@example.com", "calendarId": ext["id"]},
+            "scope": "all",
+            "changes": {"title": "Workshop Updated", "calendarId": uni["id"]},
+        })
+        with open(rich_path, "r", encoding="utf-8") as handle:
+            after_move_src = handle.read()
+        self.assertNotIn("plain-1@example.com", after_move_src)
+        self.assertIn("rec-1@example.com", after_move_src)
+        self.assertIn("BEGIN:VTODO", after_move_src)
+
+        with open(local_mod.group_ics_path(uni), "r", encoding="utf-8") as handle:
+            after_move_dest = handle.read()
+        for expected in (
+            "UID:plain-1@example.com",
+            "SUMMARY:Workshop Updated",
+            "DESCRIPTION:Bring laptop\\, power brick",
+            "ATTENDEE;CN=Sam:mailto:sam@example.com",
+            "URL:https://example.com/workshop",
+            "X-CUSTOM-PROP:keep-me",
+        ):
+            self.assertIn(expected, after_move_dest)
+
+        # Deleting the created event leaves remaining data untouched
+        added = next(e for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"] if e["title"] == "Added")
+        local_mod.delete(groups, {"event": {"seriesId": added["id"], "calendarId": ext["id"]}})
+        with open(rich_path, "r", encoding="utf-8") as handle:
+            after_delete = handle.read()
+        self.assertNotIn("SUMMARY:Added", after_delete)
+        self.assertIn("RRULE:FREQ=WEEKLY;COUNT=3", after_delete)
+        self.assertIn("BEGIN:VTODO", after_delete)
+
+    def test_concurrent_writes_serialized_and_cross_calendar_move_rollback(self):
+        groups = local_mod.ensure_store()
+        uni, trab, _ = groups
+        script = os.path.join(here, "..", "backends", "local.py")
+
+        env = dict(os.environ)
+        env["XDG_CONFIG_HOME"] = self.home.name
+        procs = []
+        for i in range(6):
+            payload = json.dumps({
+                "kind": "create",
+                "request": {
+                    "title": "Concurrent %d" % i,
+                    "date": "2026-10-19",
+                    "allDay": True,
+                    "calendarId": uni["id"],
+                },
+            }).encode("utf-8")
+            proc = subprocess.Popen(
+                ["/usr/bin/python3", "-I", script, "write"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            procs.append((proc, payload))
+
+        for proc, payload in procs:
+            out, err = proc.communicate(payload, timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=err.decode("utf-8", "replace"))
+            self.assertTrue(json.loads(out.decode("utf-8").splitlines()[0])["ok"])
+
+        titles = sorted(e["title"] for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"])
+        self.assertEqual(titles, ["Concurrent %d" % i for i in range(6)])
+
+        # Simulate failure on second write (source write) during cross-calendar move
+        ev = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"][0]
+        real_atomic_write = local_mod.atomic_write
+        calls = {"n": 0}
+
+        def fail_second_write(path, content):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise local_mod.Failure("simulated source failure")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_second_write
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.edit(groups, {
+                    "event": {"seriesId": ev["id"], "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": trab["id"]},
+                })
+        finally:
+            local_mod.atomic_write = real_atomic_write
+
+        # Destination must be rolled back (empty), source must retain all 6 events
+        self.assertEqual(local_mod.read_group_events(trab), [])
+        self.assertEqual(len(local_mod.read_group_events(uni)), 6)
 
 
 if __name__ == "__main__":

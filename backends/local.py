@@ -13,7 +13,9 @@ per group under ~/.config/omacal/local/ (mode 600, atomic writes).
   local.py rename-group < req    {"ok": true, "message": ...}
   local.py remove-group ID       {"ok": true, "message": ...}
 """
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -148,6 +150,41 @@ def new_group_id():
     return "g" + secrets.token_hex(8)
 
 
+def lock_path():
+    return os.path.join(base_dir(), ".local.lock")
+
+
+_LOCK_STACK = []
+
+
+@contextlib.contextmanager
+def store_lock():
+    lp = lock_path()
+    if any(item is not None and item[0] == lp for item in _LOCK_STACK):
+        _LOCK_STACK.append(None)
+        try:
+            yield
+        finally:
+            _LOCK_STACK.pop()
+        return
+    os.makedirs(base_dir(), mode=0o700, exist_ok=True)
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    _LOCK_STACK.append((lp, fd))
+    try:
+        yield
+    finally:
+        _LOCK_STACK.pop()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def atomic_write(path, content):
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -156,6 +193,8 @@ def atomic_write(path, content):
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, path)
     except OSError:
         try:
@@ -174,22 +213,9 @@ def save_groups(groups):
     atomic_write(registry_path(), payload)
 
 
-def ensure_store():
-    path = registry_path()
-    try:
-        with open(path, "rb") as handle:
-            raw = json.loads(handle.read(1024 * 1024))
-    except FileNotFoundError:
-        groups = []
-        for name, color in SEED_GROUPS:
-            gid = new_group_id()
-            groups.append({"id": gid, "name": name, "color": color})
-            atomic_write(group_ics_path(gid), empty_ics())
-        save_groups(groups)
-        return groups
-    except (OSError, ValueError):
-        raise Failure("Calendar for Omarchy could not read its local group list, %s." % path) from None
-
+def _load_groups_json(path):
+    with open(path, "rb") as handle:
+        raw = json.loads(handle.read(1024 * 1024))
     items = raw.get("groups") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         raise Failure("Calendar for Omarchy could not read its local group list, %s." % path)
@@ -207,6 +233,28 @@ def ensure_store():
             entry["path"] = custom
         groups.append(entry)
     return groups[:MAX_GROUPS]
+
+
+def ensure_store():
+    path = registry_path()
+    try:
+        return _load_groups_json(path)
+    except FileNotFoundError:
+        with store_lock():
+            try:
+                return _load_groups_json(path)
+            except FileNotFoundError:
+                groups = []
+                for name, color in SEED_GROUPS:
+                    gid = new_group_id()
+                    groups.append({"id": gid, "name": name, "color": color})
+                    atomic_write(group_ics_path(gid), empty_ics())
+                save_groups(groups)
+                return groups
+            except (OSError, ValueError):
+                raise Failure("Calendar for Omarchy could not read its local group list, %s." % path) from None
+    except (OSError, ValueError):
+        raise Failure("Calendar for Omarchy could not read its local group list, %s." % path) from None
 
 
 def next_color(groups):
@@ -237,35 +285,36 @@ def add_group(request):
         raise Failure("Calendar for Omarchy could not read that group.")
     name = clean_group_name(request.get("name"))
     custom_path = clean_custom_path(request.get("path"))
-    groups = ensure_store()
-    if len(groups) >= MAX_GROUPS:
-        raise Failure("Calendar for Omarchy supports up to %d local groups." % MAX_GROUPS)
-    if any(g["name"].casefold() == name.casefold() for g in groups):
-        raise Failure("A group named “%s” already exists." % name)
-    gid = new_group_id()
-    entry = {"id": gid, "name": name, "color": next_color(groups)}
-    if custom_path:
-        if any(os.path.abspath(group_ics_path(g)) == custom_path for g in groups):
-            raise Failure("Another local group already uses that .ics file.")
-        if os.path.exists(custom_path):
-            try:
-                with open(custom_path, "rb") as handle:
-                    raw = handle.read(ICS_LIMIT + 1)
-            except OSError:
-                raise Failure("Could not read existing .ics file %s." % custom_path) from None
-            if len(raw) > ICS_LIMIT:
-                raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
-            text = raw.decode("utf-8", "replace")
-            if not re.search(r"(?im)^BEGIN:VCALENDAR\s*$", text):
-                raise Failure("That existing file is not a valid .ics calendar.")
+    with store_lock():
+        groups = ensure_store()
+        if len(groups) >= MAX_GROUPS:
+            raise Failure("Calendar for Omarchy supports up to %d local groups." % MAX_GROUPS)
+        if any(g["name"].casefold() == name.casefold() for g in groups):
+            raise Failure("A group named “%s” already exists." % name)
+        gid = new_group_id()
+        entry = {"id": gid, "name": name, "color": next_color(groups)}
+        if custom_path:
+            if any(os.path.abspath(group_ics_path(g)) == custom_path for g in groups):
+                raise Failure("Another local group already uses that .ics file.")
+            if os.path.exists(custom_path):
+                try:
+                    with open(custom_path, "rb") as handle:
+                        raw = handle.read(ICS_LIMIT + 1)
+                except OSError:
+                    raise Failure("Could not read existing .ics file %s." % custom_path) from None
+                if len(raw) > ICS_LIMIT:
+                    raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
+                text = raw.decode("utf-8", "replace")
+                if not re.search(r"(?im)^BEGIN:VCALENDAR\s*$", text):
+                    raise Failure("That existing file is not a valid .ics calendar.")
+            else:
+                atomic_write(custom_path, empty_ics())
+            entry["path"] = custom_path
         else:
-            atomic_write(custom_path, empty_ics())
-        entry["path"] = custom_path
-    else:
-        atomic_write(group_ics_path(gid), empty_ics())
-    groups.append(entry)
-    save_groups(groups)
-    return "Added “%s”." % name
+            atomic_write(group_ics_path(gid), empty_ics())
+        groups.append(entry)
+        save_groups(groups)
+        return "Added “%s”." % name
 
 
 def rename_group(request):
@@ -275,36 +324,38 @@ def rename_group(request):
     if not valid_group_id(gid):
         raise Failure("That local group is not valid.")
     name = clean_group_name(request.get("name"))
-    groups = ensure_store()
-    target = next((g for g in groups if g["id"] == gid), None)
-    if target is None:
-        raise Failure("That local group is not there any more.")
-    if any(g["id"] != gid and g["name"].casefold() == name.casefold() for g in groups):
-        raise Failure("A group named “%s” already exists." % name)
-    target["name"] = name
-    save_groups(groups)
-    return "Renamed to “%s”." % name
+    with store_lock():
+        groups = ensure_store()
+        target = next((g for g in groups if g["id"] == gid), None)
+        if target is None:
+            raise Failure("That local group is not there any more.")
+        if any(g["id"] != gid and g["name"].casefold() == name.casefold() for g in groups):
+            raise Failure("A group named “%s” already exists." % name)
+        target["name"] = name
+        save_groups(groups)
+        return "Renamed to “%s”." % name
 
 
 def remove_group(group_id):
     if not valid_group_id(group_id):
         raise Failure("That local group is not valid.")
-    groups = ensure_store()
-    target = next((g for g in groups if g["id"] == group_id), None)
-    if target is None:
-        raise Failure("That local group is not there any more.")
-    if len(groups) <= 1:
-        raise Failure("Keep at least one local group.")
-    kept = [g for g in groups if g["id"] != group_id]
-    save_groups(kept)
-    if not target.get("path"):
-        try:
-            os.unlink(group_ics_path(target))
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-    return "Removed “%s”." % target["name"]
+    with store_lock():
+        groups = ensure_store()
+        target = next((g for g in groups if g["id"] == group_id), None)
+        if target is None:
+            raise Failure("That local group is not there any more.")
+        if len(groups) <= 1:
+            raise Failure("Keep at least one local group.")
+        kept = [g for g in groups if g["id"] != group_id]
+        save_groups(kept)
+        if not target.get("path"):
+            try:
+                os.unlink(group_ics_path(target))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        return "Removed “%s”." % target["name"]
 
 
 # ---------------------------------------------------------------------------
@@ -506,6 +557,7 @@ def parse_component(component):
     summary_prop = first(props, "SUMMARY")
     location_prop = first(props, "LOCATION")
     dtstamp_prop = first(props, "DTSTAMP")
+    recurring = bool(first(props, "RRULE") or first(props, "RDATE") or first(props, "RECURRENCE-ID"))
     return {
         "uid": uid,
         "dtstamp": dtstamp_prop[2].strip() if dtstamp_prop else dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
@@ -517,21 +569,28 @@ def parse_component(component):
         "title": unescape_ics(summary_prop[2]).strip()[:256] if summary_prop else "(untitled)",
         "location": unescape_ics(location_prop[2]).strip()[:256] if location_prop else "",
         "leads": alarm_leads(component["alarms"]),
+        "recurring": recurring,
     }
 
 
-def read_group_events(group_or_id):
+def read_raw_ics(group_or_id):
     path = group_ics_path(group_or_id)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(ICS_LIMIT + 1)
     except FileNotFoundError:
-        return []
+        return False, ""
     except OSError:
         raise Failure("Could not read local calendar %s." % path) from None
     if len(raw) > ICS_LIMIT:
         raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
-    text = raw.decode("utf-8", "replace")
+    return True, raw.decode("utf-8", "replace")
+
+
+def read_group_events(group_or_id):
+    exists, text = read_raw_ics(group_or_id)
+    if not exists:
+        return []
     events = []
     for comp in components(text):
         parsed = parse_component(comp)
@@ -550,26 +609,230 @@ def format_dt_prop(prop_name, value, tz_name):
     return "%s:%s" % (prop_name, value.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
 
 
+def folded_entry(line):
+    return line, fold_line(line).split("\r\n")
+
+
+def logical_lines(text):
+    entries = []
+    for raw_line in text.splitlines():
+        if raw_line.startswith((" ", "\t")) and entries:
+            unfolded, raw_list = entries[-1]
+            entries[-1] = (unfolded + raw_line[1:], raw_list + [raw_line])
+        else:
+            entries.append((raw_line, [raw_line]))
+    return entries
+
+
+def parse_calendar_doc(text):
+    if not text.strip():
+        return {
+            "blocks": [{"kind": "raw", "lines": ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID]}],
+            "footer": ["END:VCALENDAR"],
+        }
+    blocks = []
+    footer = []
+    stack = []
+    cur_raw = []
+    cur_vevent = None
+    for unfolded, raw_lines in logical_lines(text):
+        parsed = parse_line(unfolded)
+        if cur_vevent is not None:
+            cur_vevent["entries"].append((unfolded, raw_lines))
+            if parsed is not None:
+                name, _, value = parsed
+                if name == "BEGIN":
+                    stack.append(value.strip().upper())
+                elif name == "END":
+                    kind = value.strip().upper()
+                    if stack:
+                        stack.pop()
+                    if kind == "VEVENT" and stack == ["VCALENDAR"]:
+                        blocks.append(cur_vevent)
+                        cur_vevent = None
+                elif stack == ["VCALENDAR", "VEVENT"]:
+                    if name == "UID" and not cur_vevent["uid"]:
+                        cur_vevent["uid"] = unescape_ics(value).strip()[:160]
+                    elif name in ("RRULE", "RDATE", "RECURRENCE-ID"):
+                        cur_vevent["recurring"] = True
+            continue
+
+        if footer:
+            footer.extend(raw_lines)
+            continue
+
+        if parsed is not None:
+            name, _, value = parsed
+            if name == "BEGIN":
+                kind = value.strip().upper()
+                if kind == "VEVENT" and stack == ["VCALENDAR"]:
+                    if cur_raw:
+                        blocks.append({"kind": "raw", "lines": cur_raw})
+                        cur_raw = []
+                    stack.append("VEVENT")
+                    cur_vevent = {"kind": "vevent", "uid": "", "recurring": False, "entries": [(unfolded, raw_lines)]}
+                    continue
+                stack.append(kind)
+                cur_raw.extend(raw_lines)
+                continue
+            if name == "END":
+                kind = value.strip().upper()
+                if kind == "VCALENDAR" and stack == ["VCALENDAR"]:
+                    if cur_raw:
+                        blocks.append({"kind": "raw", "lines": cur_raw})
+                        cur_raw = []
+                    stack.pop()
+                    footer.extend(raw_lines)
+                    continue
+                if stack:
+                    stack.pop()
+                cur_raw.extend(raw_lines)
+                continue
+        cur_raw.extend(raw_lines)
+
+    if cur_vevent is not None:
+        blocks.append(cur_vevent)
+    if cur_raw:
+        blocks.append({"kind": "raw", "lines": cur_raw})
+    if not blocks:
+        blocks.append({"kind": "raw", "lines": ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID]})
+    if not footer:
+        footer = ["END:VCALENDAR"]
+    return {"blocks": blocks, "footer": footer}
+
+
+def serialize_calendar_doc(doc):
+    lines = []
+    for block in doc["blocks"]:
+        if block["kind"] == "raw":
+            lines.extend(block["lines"])
+        else:
+            for _, raw_lines in block["entries"]:
+                lines.extend(raw_lines)
+    lines.extend(doc["footer"])
+    return "\r\n".join(lines) + "\r\n"
+
+
+def alarm_entries_for(leads):
+    out = []
+    for lead in leads or []:
+        out.append(folded_entry("BEGIN:VALARM"))
+        out.append(folded_entry("ACTION:DISPLAY"))
+        out.append(folded_entry("DESCRIPTION:Reminder"))
+        out.append(folded_entry("TRIGGER:" + format_trigger(int(lead))))
+        out.append(folded_entry("END:VALARM"))
+    return out
+
+
+def vevent_entries_from_event(ev):
+    entries = [
+        folded_entry("BEGIN:VEVENT"),
+        folded_entry("UID:" + ev["uid"]),
+        folded_entry("DTSTAMP:" + (ev.get("dtstamp") or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))),
+        folded_entry(format_dt_prop("DTSTART", ev["start"], ev.get("start_tz", ""))),
+        folded_entry(format_dt_prop("DTEND", ev["end"], ev.get("end_tz", ""))),
+        folded_entry("SUMMARY:" + escape_ics(ev["title"])),
+    ]
+    if ev.get("location"):
+        entries.append(folded_entry("LOCATION:" + escape_ics(ev["location"])))
+    entries.extend(alarm_entries_for(ev.get("leads")))
+    entries.append(folded_entry("END:VEVENT"))
+    return entries
+
+
+def patch_vevent_entries(entries, updated_ev, changes):
+    replace_alarms = "remind" in changes
+    update_title = "title" in changes
+    update_location = "location" in changes
+    update_schedule = "schedule" in changes
+    dtstamp_line = "DTSTAMP:" + (updated_ev.get("dtstamp") or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    dtstart_line = format_dt_prop("DTSTART", updated_ev["start"], updated_ev.get("start_tz", ""))
+    dtend_line = format_dt_prop("DTEND", updated_ev["end"], updated_ev.get("end_tz", ""))
+    summary_line = "SUMMARY:" + escape_ics(updated_ev["title"])
+    location_line = ("LOCATION:" + escape_ics(updated_ev["location"])) if updated_ev.get("location") else ""
+
+    out = []
+    seen = set()
+    alarm_depth = 0
+    end_entry = None
+
+    for unfolded, raw_lines in entries:
+        parsed = parse_line(unfolded)
+        if parsed is None:
+            if alarm_depth == 0 or not replace_alarms:
+                out.append((unfolded, raw_lines))
+            continue
+        name, _, value = parsed
+        if alarm_depth > 0:
+            if name == "BEGIN":
+                alarm_depth += 1
+            elif name == "END":
+                alarm_depth -= 1
+            if not replace_alarms:
+                out.append((unfolded, raw_lines))
+            continue
+
+        if name == "BEGIN" and value.strip().upper() == "VALARM":
+            alarm_depth = 1
+            if not replace_alarms:
+                out.append((unfolded, raw_lines))
+            continue
+        if name == "END" and value.strip().upper() == "VEVENT":
+            end_entry = (unfolded, raw_lines)
+            continue
+        if name == "DTSTAMP":
+            if "DTSTAMP" not in seen:
+                out.append(folded_entry(dtstamp_line))
+                seen.add("DTSTAMP")
+            continue
+        if name == "SUMMARY" and update_title:
+            if "SUMMARY" not in seen:
+                out.append(folded_entry(summary_line))
+                seen.add("SUMMARY")
+            continue
+        if name == "LOCATION" and update_location:
+            if "LOCATION" not in seen and location_line:
+                out.append(folded_entry(location_line))
+            seen.add("LOCATION")
+            continue
+        if name == "DTSTART" and update_schedule:
+            if "DTSTART" not in seen:
+                out.append(folded_entry(dtstart_line))
+                seen.add("DTSTART")
+            continue
+        if name == "DTEND" and update_schedule:
+            if "DTEND" not in seen:
+                out.append(folded_entry(dtend_line))
+                seen.add("DTEND")
+            continue
+        if name == "DURATION" and update_schedule:
+            continue
+        out.append((unfolded, raw_lines))
+
+    if "DTSTAMP" not in seen:
+        out.append(folded_entry(dtstamp_line))
+    if update_schedule:
+        if "DTSTART" not in seen:
+            out.append(folded_entry(dtstart_line))
+        if "DTEND" not in seen:
+            out.append(folded_entry(dtend_line))
+    if update_title and "SUMMARY" not in seen:
+        out.append(folded_entry(summary_line))
+    if update_location and "LOCATION" not in seen and location_line:
+        out.append(folded_entry(location_line))
+    if replace_alarms:
+        out.extend(alarm_entries_for(updated_ev.get("leads")))
+    out.append(end_entry if end_entry is not None else folded_entry("END:VEVENT"))
+    return out
+
+
 def serialize_calendar(events):
-    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID]
-    for ev in events:
-        lines.append("BEGIN:VEVENT")
-        lines.append("UID:" + ev["uid"])
-        lines.append("DTSTAMP:" + (ev.get("dtstamp") or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
-        lines.append(format_dt_prop("DTSTART", ev["start"], ev.get("start_tz", "")))
-        lines.append(format_dt_prop("DTEND", ev["end"], ev.get("end_tz", "")))
-        lines.append("SUMMARY:" + escape_ics(ev["title"]))
-        if ev.get("location"):
-            lines.append("LOCATION:" + escape_ics(ev["location"]))
-        for lead in ev.get("leads") or []:
-            lines.append("BEGIN:VALARM")
-            lines.append("ACTION:DISPLAY")
-            lines.append("DESCRIPTION:Reminder")
-            lines.append("TRIGGER:" + format_trigger(int(lead)))
-            lines.append("END:VALARM")
-        lines.append("END:VEVENT")
-    lines.append("END:VCALENDAR")
-    return "\r\n".join(fold_line(line) for line in lines) + "\r\n"
+    doc = {
+        "blocks": [{"kind": "raw", "lines": ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + PRODID]}]
+        + [{"kind": "vevent", "uid": ev["uid"], "recurring": False, "entries": vevent_entries_from_event(ev)} for ev in events],
+        "footer": ["END:VCALENDAR"],
+    }
+    return serialize_calendar_doc(doc)
 
 
 def save_group_events(group_or_id, events):
@@ -615,11 +878,12 @@ def project_event(ev, group):
         starts_at = begins.isoformat()
         ends_at = ends.isoformat()
     leads = list(ev.get("leads") or [])
+    recurring = bool(ev.get("recurring"))
     return {
         "id": ev["uid"],
         "occurrence_id": "",
         "parent_id": "",
-        "recurring": False,
+        "recurring": recurring,
         "title": ev["title"] or "(untitled)",
         "all_day": all_day,
         "starts_at": starts_at,
@@ -634,7 +898,7 @@ def project_event(ev, group):
         "status": "",
         "reminders": [(begins - dt.timedelta(seconds=s)).astimezone(dt.timezone.utc).isoformat() for s in leads],
         "reminder_leads": leads,
-        "editable": True,
+        "editable": not recurring,
     }
 
 
@@ -725,7 +989,6 @@ def create(groups, r):
         raise Failure("Give the event a title.")
     date = checked_day(r.get("date"))
     end_date = checked_day(r.get("endDate") or date)
-    group = find_group(groups, r.get("calendarId"))
     all_day, start, end, start_tz, end_tz = schedule_values({
         "allDay": bool(r.get("allDay")) or not r.get("startTime"),
         "startTime": r.get("startTime"),
@@ -733,10 +996,7 @@ def create(groups, r):
         "timeZone": r.get("timeZone"),
         "endTimeZone": r.get("endTimeZone"),
     }, date, end_date)
-    events = read_group_events(group)
-    if len(events) >= EVENT_LIMIT:
-        raise Failure("That local group has too many events.")
-    events.append({
+    new_ev = {
         "uid": uuid.uuid4().hex + "@omacal.local",
         "dtstamp": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         "all_day": all_day,
@@ -747,72 +1007,130 @@ def create(groups, r):
         "title": title,
         "location": clean_text(r.get("location"), 256),
         "leads": leads_for(r.get("remind")),
-    })
-    save_group_events(group, events)
+    }
+    with store_lock():
+        current_groups = ensure_store() if os.path.exists(registry_path()) else groups
+        group = find_group(current_groups, r.get("calendarId"))
+        _, raw_text = read_raw_ics(group)
+        doc = parse_calendar_doc(raw_text)
+        if sum(1 for b in doc["blocks"] if b["kind"] == "vevent") >= EVENT_LIMIT:
+            raise Failure("That local group has too many events.")
+        doc["blocks"].append({
+            "kind": "vevent",
+            "uid": new_ev["uid"],
+            "recurring": False,
+            "entries": vevent_entries_from_event(new_ev),
+        })
+        atomic_write(group_ics_path(group), serialize_calendar_doc(doc))
     return "Event created"
 
 
 def edit(groups, r):
     event = r.get("event") or {}
     changes = r.get("changes") or {}
-    group = find_group(groups, event.get("calendarId"))
     uid = clean_text(event.get("seriesId"), 160)
     if not uid:
         raise Failure("Calendar for Omarchy cannot name that local event.")
-    source_events = read_group_events(group)
-    idx = next((i for i, ev in enumerate(source_events) if ev["uid"] == uid), None)
-    if idx is None:
-        raise Failure("That local event is no longer there. Refresh and try again.")
-    updated = dict(source_events[idx])
-    if "title" in changes:
-        title = clean_text(changes["title"], 256)
-        if not title:
-            raise Failure("Give the event a title.")
-        updated["title"] = title
-    if "location" in changes:
-        updated["location"] = clean_text(changes["location"], 256)
-    if "remind" in changes:
-        updated["leads"] = leads_for(changes["remind"])
-    s = changes.get("schedule")
-    if s:
-        date = checked_day(s.get("date"))
-        end_date = checked_day(s.get("endDate") or date)
-        all_day, start, end, start_tz, end_tz = schedule_values(s, date, end_date)
-        updated["all_day"] = all_day
-        updated["start"] = start
-        updated["end"] = end
-        updated["start_tz"] = start_tz
-        updated["end_tz"] = end_tz
-    updated["dtstamp"] = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    with store_lock():
+        current_groups = ensure_store() if os.path.exists(registry_path()) else groups
+        group = find_group(current_groups, event.get("calendarId"))
+        source_path = group_ics_path(group)
+        _, source_raw = read_raw_ics(group)
+        source_doc = parse_calendar_doc(source_raw)
+        matches = [(i, b) for i, b in enumerate(source_doc["blocks"]) if b["kind"] == "vevent" and b["uid"] == uid]
+        if not matches:
+            raise Failure("That local event is no longer there. Refresh and try again.")
+        if len(matches) > 1 or matches[0][1].get("recurring"):
+            raise Failure("Recurring events in external .ics files cannot be edited here.")
+        block_idx, block = matches[0]
 
-    moving_to = clean_text(changes.get("calendarId"), 64)
-    if moving_to and moving_to != group["id"]:
-        dest = find_group(groups, moving_to)
-        dest_events = read_group_events(dest)
-        if len(dest_events) >= EVENT_LIMIT:
-            raise Failure("That local group has too many events.")
-        dest_events = [ev for ev in dest_events if ev["uid"] != uid]
-        dest_events.append(updated)
-        save_group_events(dest, dest_events)
-        del source_events[idx]
-        save_group_events(group, source_events)
-    else:
-        source_events[idx] = updated
-        save_group_events(group, source_events)
+        parsed_events = [parse_component(c) for c in components("\r\n".join(line for _, lines in block["entries"] for line in lines))]
+        parsed_ev = next((ev for ev in parsed_events if ev is not None and ev["uid"] == uid), None)
+        if parsed_ev is None:
+            raise Failure("That local event is no longer there. Refresh and try again.")
+        if parsed_ev.get("recurring"):
+            raise Failure("Recurring events in external .ics files cannot be edited here.")
+
+        updated = dict(parsed_ev)
+        if "title" in changes:
+            title = clean_text(changes["title"], 256)
+            if not title:
+                raise Failure("Give the event a title.")
+            updated["title"] = title
+        if "location" in changes:
+            updated["location"] = clean_text(changes["location"], 256)
+        if "remind" in changes:
+            updated["leads"] = leads_for(changes["remind"])
+        s = changes.get("schedule")
+        if s:
+            date = checked_day(s.get("date"))
+            end_date = checked_day(s.get("endDate") or date)
+            all_day, start, end, start_tz, end_tz = schedule_values(s, date, end_date)
+            updated["all_day"] = all_day
+            updated["start"] = start
+            updated["end"] = end
+            updated["start_tz"] = start_tz
+            updated["end_tz"] = end_tz
+        updated["dtstamp"] = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        patched_entries = patch_vevent_entries(block["entries"], updated, changes)
+
+        moving_to = clean_text(changes.get("calendarId"), 64)
+        if moving_to and moving_to != group["id"]:
+            dest = find_group(current_groups, moving_to)
+            dest_path = group_ics_path(dest)
+            dest_existed, dest_raw = read_raw_ics(dest)
+            dest_doc = parse_calendar_doc(dest_raw)
+            if sum(1 for b in dest_doc["blocks"] if b["kind"] == "vevent" and b["uid"] != uid) >= EVENT_LIMIT:
+                raise Failure("That local group has too many events.")
+            dest_doc["blocks"] = [b for b in dest_doc["blocks"] if not (b["kind"] == "vevent" and b["uid"] == uid)]
+            dest_doc["blocks"].append({
+                "kind": "vevent",
+                "uid": uid,
+                "recurring": False,
+                "entries": patched_entries,
+            })
+            new_dest_text = serialize_calendar_doc(dest_doc)
+            del source_doc["blocks"][block_idx]
+            new_source_text = serialize_calendar_doc(source_doc)
+
+            atomic_write(dest_path, new_dest_text)
+            try:
+                atomic_write(source_path, new_source_text)
+            except (Failure, OSError):
+                try:
+                    if dest_existed:
+                        atomic_write(dest_path, dest_raw)
+                    else:
+                        try:
+                            os.unlink(dest_path)
+                        except FileNotFoundError:
+                            pass
+                except (Failure, OSError):
+                    raise Failure("Could not move event and destination rollback also failed; check both local calendars.") from None
+                raise Failure("Could not move event: source calendar could not be updated; destination was restored.") from None
+        else:
+            block["entries"] = patched_entries
+            atomic_write(source_path, serialize_calendar_doc(source_doc))
     return "Event updated"
 
 
 def delete(groups, r):
     event = r.get("event") or {}
-    group = find_group(groups, event.get("calendarId"))
     uid = clean_text(event.get("seriesId"), 160)
     if not uid:
         raise Failure("Calendar for Omarchy cannot name that local event.")
-    events = read_group_events(group)
-    kept = [ev for ev in events if ev["uid"] != uid]
-    if len(kept) == len(events):
-        raise Failure("That local event is no longer there. Refresh and try again.")
-    save_group_events(group, kept)
+    with store_lock():
+        current_groups = ensure_store() if os.path.exists(registry_path()) else groups
+        group = find_group(current_groups, event.get("calendarId"))
+        _, raw_text = read_raw_ics(group)
+        doc = parse_calendar_doc(raw_text)
+        matches = [(i, b) for i, b in enumerate(doc["blocks"]) if b["kind"] == "vevent" and b["uid"] == uid]
+        if not matches:
+            raise Failure("That local event is no longer there. Refresh and try again.")
+        if len(matches) > 1 or matches[0][1].get("recurring"):
+            raise Failure("Recurring events in external .ics files cannot be deleted here.")
+        del doc["blocks"][matches[0][0]]
+        atomic_write(group_ics_path(group), serialize_calendar_doc(doc))
     return "Event deleted"
 
 
