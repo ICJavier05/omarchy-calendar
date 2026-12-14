@@ -521,18 +521,17 @@ class CliMain(LocalTestBase):
         titles = sorted(e["title"] for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"])
         self.assertEqual(titles, ["Concurrent %d" % i for i in range(6)])
 
-        # Simulate failure on second write (source write) during cross-calendar move
+        # Simulate failure on source write during cross-calendar move
         ev = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"][0]
         real_atomic_write = local_mod.atomic_write
-        calls = {"n": 0}
+        uni_path = local_mod.group_ics_path(uni)
 
-        def fail_second_write(path, content):
-            calls["n"] += 1
-            if calls["n"] == 2:
+        def fail_source_write(path, content):
+            if path == uni_path:
                 raise local_mod.Failure("simulated source failure")
             return real_atomic_write(path, content)
 
-        local_mod.atomic_write = fail_second_write
+        local_mod.atomic_write = fail_source_write
         try:
             with self.assertRaises(local_mod.Failure):
                 local_mod.edit(groups, {
@@ -543,9 +542,242 @@ class CliMain(LocalTestBase):
         finally:
             local_mod.atomic_write = real_atomic_write
 
-        # Destination must be rolled back (empty), source must retain all 6 events
+        # Destination must be rolled back (empty), source must retain all 6 events, journal removed
         self.assertEqual(local_mod.read_group_events(trab), [])
         self.assertEqual(len(local_mod.read_group_events(uni)), 6)
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+
+    def test_move_rejects_uid_collision_and_recovers_from_interrupted_move(self):
+        groups = local_mod.ensure_store()
+        uni, trab, _ = groups
+        uni_path = local_mod.group_ics_path(uni)
+        trab_path = local_mod.group_ics_path(trab)
+
+        src_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:collide-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:Source title\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        dst_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:collide-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261021\r\nDTEND;VALUE=DATE:20261022\r\nSUMMARY:Dest title\r\n"
+            "DESCRIPTION:Keep destination\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        local_mod.atomic_write(uni_path, src_ics)
+        local_mod.atomic_write(trab_path, dst_ics)
+
+        # 1. Moving into a calendar that already has the same UID must be rejected
+        with self.assertRaises(local_mod.Failure):
+            local_mod.edit(groups, {
+                "event": {"seriesId": "collide-1@example.com", "calendarId": uni["id"]},
+                "scope": "all",
+                "changes": {"calendarId": trab["id"]},
+            })
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Source title"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["Dest title"])
+        with open(trab_path, "r", encoding="utf-8") as handle:
+            self.assertIn("DESCRIPTION:Keep destination", handle.read())
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+
+        # 2. Simulate hard crash between writing destination and updating source
+        moved_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:move-crash@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261020\r\nDTEND;VALUE=DATE:20261021\r\nSUMMARY:Crash safe\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        empty = local_mod.empty_ics()
+        local_mod.atomic_write(uni_path, moved_ics)
+        local_mod.atomic_write(trab_path, moved_ics)
+        local_mod.write_move_journal(uni_path, trab_path, moved_ics, empty, True, dst_ics)
+
+        # A fresh process starting up must complete the interrupted move before reading
+        script = os.path.join(here, "..", "backends", "local.py")
+        env = dict(os.environ)
+        env["XDG_CONFIG_HOME"] = self.home.name
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-I", script, "weeks", "2026-10-19"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        week = json.loads(proc.stdout.splitlines()[0])
+        self.assertEqual(len(week["events"]), 1)
+        self.assertEqual(week["events"][0]["title"], "Crash safe")
+        self.assertEqual(week["events"][0]["calendar_id"], trab["id"])
+        self.assertEqual(local_mod.read_group_events(uni), [])
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertFalse(os.path.exists(local_mod.move_payload_path("dest")))
+
+    def test_bom_alarms_schedule_none_symlinks_and_dest_missing_rollback(self):
+        groups = local_mod.ensure_store()
+        uni, trab, _ = groups
+
+        # 1. UTF-8 BOM on external .ics must not bypass UID collision or lose unmanaged VALARMs/DURATION
+        ext_dir = os.path.join(self.home.name, "ext")
+        os.makedirs(ext_dir, exist_ok=True)
+        bom_path = os.path.join(ext_dir, "bom.ics")
+        bom_ics = (
+            "\ufeffBEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:bom-uid@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261020\r\nDURATION:P1D\r\nSUMMARY:BOM Event\r\n"
+            "LOCATION:Old Room\r\n"
+            "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Rem\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n"
+            "BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Mail\r\nDESCRIPTION:Body\r\n"
+            "ATTENDEE:mailto:user@example.com\r\nTRIGGER;RELATED=END:-PT5M\r\nEND:VALARM\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:rdate-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261022\r\nDTEND;VALUE=DATE:20261023\r\n"
+            "RDATE;VALUE=DATE:20261024\r\nSUMMARY:RDATE Event\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        with open(bom_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(bom_ics)
+        os.chmod(bom_path, 0o640)
+
+        local_mod.add_group({"name": "BOMGroup", "path": bom_path})
+        groups = local_mod.ensure_store()
+        bom_group = next(g for g in groups if g["name"] == "BOMGroup")
+
+        # Duplicate via symlinked parent directory must be rejected
+        sym_dir = os.path.join(self.home.name, "ext-link")
+        os.symlink(ext_dir, sym_dir)
+        with self.assertRaises(local_mod.Failure):
+            local_mod.add_group({"name": "Alias", "path": os.path.join(sym_dir, "bom.ics")})
+
+        # RDATE event must be read-only
+        with self.assertRaises(local_mod.Failure):
+            local_mod.edit(groups, {"event": {"seriesId": "rdate-1@example.com", "calendarId": bom_group["id"]}, "changes": {"title": "No"}})
+
+        # Edit with schedule=None, clear location, clear managed reminder:
+        # DURATION and unmanaged EMAIL VALARM must survive; external file mode 0640 preserved
+        local_mod.edit(groups, {
+            "event": {"seriesId": "bom-uid@example.com", "calendarId": bom_group["id"]},
+            "scope": "all",
+            "changes": {"title": "BOM Edited", "location": "", "remind": "", "schedule": None},
+        })
+        with open(bom_path, "r", encoding="utf-8") as handle:
+            edited = handle.read()
+        self.assertIn("SUMMARY:BOM Edited", edited)
+        self.assertIn("DURATION:P1D", edited)
+        self.assertNotIn("LOCATION:Old Room", edited)
+        self.assertNotIn("TRIGGER:-PT10M", edited)
+        self.assertIn("ACTION:EMAIL", edited)
+        self.assertIn("TRIGGER;RELATED=END:-PT5M", edited)
+        self.assertEqual(os.stat(bom_path).st_mode & 0o777, 0o640)
+
+        # Moving a colliding UID into BOM-prefixed calendar must still be rejected
+        local_mod.atomic_write(local_mod.group_ics_path(uni), (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:bom-uid@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:Source Collide\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+        with self.assertRaises(local_mod.Failure):
+            local_mod.edit(groups, {
+                "event": {"seriesId": "bom-uid@example.com", "calendarId": uni["id"]},
+                "scope": "all",
+                "changes": {"calendarId": bom_group["id"]},
+            })
+
+        # Rollback when destination file did not exist (destExisted=False) unlinks new dest
+        trab_path = local_mod.group_ics_path(trab)
+        os.unlink(trab_path)
+        uni_path = local_mod.group_ics_path(uni)
+        real_atomic_write = local_mod.atomic_write
+
+        def fail_uni(path, content):
+            if path == uni_path:
+                raise local_mod.Failure("simulated source fail")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_uni
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "bom-uid@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": trab["id"]},
+                })
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertFalse(os.path.exists(trab_path))
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+
+    def test_recovery_preserves_journal_on_missing_or_unwritable_targets_and_multi_vcalendar_collision(self):
+        groups = local_mod.ensure_store()
+        uni, trab, _ = groups
+        uni_path = local_mod.group_ics_path(uni)
+        trab_path = local_mod.group_ics_path(trab)
+
+        # 1. Multi-VCALENDAR destination UID collision must be rejected
+        multi_dest = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//A//EN\r\nEND:VCALENDAR\r\n"
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//B//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:multi-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261020\r\nDTEND;VALUE=DATE:20261021\r\nSUMMARY:Second Cal\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        src_ev = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:multi-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:First Cal\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        local_mod.atomic_write(uni_path, src_ev)
+        local_mod.atomic_write(trab_path, multi_dest)
+        with self.assertRaises(local_mod.Failure):
+            local_mod.edit(groups, {
+                "event": {"seriesId": "multi-1@example.com", "calendarId": uni["id"]},
+                "scope": "all",
+                "changes": {"calendarId": trab["id"]},
+            })
+
+        # 2. Recovery when destExisted=True but dest is missing (unmounted mountpoint) must NOT create phantom file
+        missing_dest = os.path.join(self.home.name, "unmounted", "cal.ics")
+        local_mod.write_move_journal(uni_path, missing_dest, src_ev, local_mod.empty_ics(), True, multi_dest)
+        with self.assertRaises(local_mod.Failure):
+            local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(missing_dest))
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+
+        # 3. Recovery when source write fails must NOT roll back dest or delete journal
+        local_mod.write_move_journal(uni_path, trab_path, src_ev, local_mod.empty_ics(), True, multi_dest)
+        real_atomic_write = local_mod.atomic_write
+
+        def fail_src(path, content):
+            if path == uni_path:
+                raise local_mod.Failure("source read-only")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_src
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.recover_pending_move()
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["First Cal"])
+
+        # Once source is writable again, recovery completes cleanly and removes journal
+        local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual(local_mod.read_group_events(uni), [])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["First Cal"])
+
+        # 4. atomic_write wraps OSError from mkstemp/makedirs on read-only parent dir as Failure
+        ro_dir = os.path.join(self.home.name, "readonly")
+        os.makedirs(ro_dir, mode=0o500)
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.atomic_write(os.path.join(ro_dir, "blocked.ics"), local_mod.empty_ics())
+        finally:
+            os.chmod(ro_dir, 0o700)
 
 
 if __name__ == "__main__":
