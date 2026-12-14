@@ -20,6 +20,7 @@ import re
 import secrets
 import sys
 import tempfile
+import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -90,10 +91,57 @@ def valid_group_id(group_id):
     return isinstance(group_id, str) and bool(GROUP_ID_RE.fullmatch(group_id))
 
 
-def group_ics_path(group_id):
+def group_ics_path(group_or_id):
+    if isinstance(group_or_id, dict):
+        custom = str(group_or_id.get("path") or "").strip()
+        if custom:
+            return custom
+        group_id = group_or_id.get("id")
+    else:
+        group_id = group_or_id
     if not valid_group_id(group_id):
         raise Failure("That local group is not valid.")
     return os.path.join(calendars_dir(), group_id + ".ics")
+
+
+def display_path(path):
+    home = os.path.expanduser("~")
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~/" + path[len(home) + 1:]
+    return path
+
+
+def clean_custom_path(raw):
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    if len(text) > 512 or any(c in text for c in ("\r", "\n", "\x00")):
+        raise Failure("That .ics path is not valid.")
+    if text.lower().startswith("file://"):
+        parts = urllib.parse.urlsplit(text)
+        if parts.scheme.lower() != "file" or parts.netloc.lower() not in ("", "localhost") \
+                or parts.username or parts.password or parts.query or parts.fragment:
+            raise Failure("Use a local file:// address or a local .ics path.")
+        text = urllib.parse.unquote(parts.path)
+        if any(c in text for c in ("\r", "\n", "\x00")):
+            raise Failure("That .ics path is not valid.")
+    if not (text.startswith("/") or text.startswith("~/")):
+        raise Failure("Use an absolute path or ~/ path ending in .ics.")
+    path = os.path.abspath(os.path.expanduser(text))
+    if len(path) > 512:
+        raise Failure("That .ics path is too long.")
+    base = os.path.basename(path)
+    if not base.lower().endswith(".ics") or len(base) <= 4:
+        raise Failure("Give a .ics file path (for example ~/calendars/work.ics).")
+    if os.path.islink(path):
+        raise Failure("Custom .ics path cannot be a symlink.")
+    if os.path.isdir(path):
+        raise Failure("That path is a folder, not a .ics file.")
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise Failure("That path is not a regular .ics file.")
+    return path
 
 
 def new_group_id():
@@ -153,7 +201,11 @@ def ensure_store():
         if not name:
             continue
         color = str(item.get("color") or "")[:32] or COLORS[len(groups) % len(COLORS)]
-        groups.append({"id": item["id"], "name": name, "color": color})
+        entry = {"id": item["id"], "name": name, "color": color}
+        custom = str(item.get("path") or "").strip()[:512]
+        if custom:
+            entry["path"] = custom
+        groups.append(entry)
     return groups[:MAX_GROUPS]
 
 
@@ -184,14 +236,34 @@ def add_group(request):
     if not isinstance(request, dict):
         raise Failure("Calendar for Omarchy could not read that group.")
     name = clean_group_name(request.get("name"))
+    custom_path = clean_custom_path(request.get("path"))
     groups = ensure_store()
     if len(groups) >= MAX_GROUPS:
         raise Failure("Calendar for Omarchy supports up to %d local groups." % MAX_GROUPS)
     if any(g["name"].casefold() == name.casefold() for g in groups):
         raise Failure("A group named “%s” already exists." % name)
     gid = new_group_id()
-    groups.append({"id": gid, "name": name, "color": next_color(groups)})
-    atomic_write(group_ics_path(gid), empty_ics())
+    entry = {"id": gid, "name": name, "color": next_color(groups)}
+    if custom_path:
+        if any(os.path.abspath(group_ics_path(g)) == custom_path for g in groups):
+            raise Failure("Another local group already uses that .ics file.")
+        if os.path.exists(custom_path):
+            try:
+                with open(custom_path, "rb") as handle:
+                    raw = handle.read(ICS_LIMIT + 1)
+            except OSError:
+                raise Failure("Could not read existing .ics file %s." % custom_path) from None
+            if len(raw) > ICS_LIMIT:
+                raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
+            text = raw.decode("utf-8", "replace")
+            if not re.search(r"(?im)^BEGIN:VCALENDAR\s*$", text):
+                raise Failure("That existing file is not a valid .ics calendar.")
+        else:
+            atomic_write(custom_path, empty_ics())
+        entry["path"] = custom_path
+    else:
+        atomic_write(group_ics_path(gid), empty_ics())
+    groups.append(entry)
     save_groups(groups)
     return "Added “%s”." % name
 
@@ -225,12 +297,13 @@ def remove_group(group_id):
         raise Failure("Keep at least one local group.")
     kept = [g for g in groups if g["id"] != group_id]
     save_groups(kept)
-    try:
-        os.unlink(group_ics_path(group_id))
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass
+    if not target.get("path"):
+        try:
+            os.unlink(group_ics_path(target))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
     return "Removed “%s”." % target["name"]
 
 
@@ -447,8 +520,8 @@ def parse_component(component):
     }
 
 
-def read_group_events(group_id):
-    path = group_ics_path(group_id)
+def read_group_events(group_or_id):
+    path = group_ics_path(group_or_id)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(ICS_LIMIT + 1)
@@ -499,8 +572,8 @@ def serialize_calendar(events):
     return "\r\n".join(fold_line(line) for line in lines) + "\r\n"
 
 
-def save_group_events(group_id, events):
-    atomic_write(group_ics_path(group_id), serialize_calendar(events))
+def save_group_events(group_or_id, events):
+    atomic_write(group_ics_path(group_or_id), serialize_calendar(events))
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +642,7 @@ def read_weeks(groups, keys):
     weeks = {key: [] for key in keys}
     count = 0
     for group in groups:
-        for ev in read_group_events(group["id"]):
+        for ev in read_group_events(group):
             begins, ends = event_bounds(ev)
             projected = project_event(ev, group)
             for key in keys:
@@ -660,7 +733,7 @@ def create(groups, r):
         "timeZone": r.get("timeZone"),
         "endTimeZone": r.get("endTimeZone"),
     }, date, end_date)
-    events = read_group_events(group["id"])
+    events = read_group_events(group)
     if len(events) >= EVENT_LIMIT:
         raise Failure("That local group has too many events.")
     events.append({
@@ -675,7 +748,7 @@ def create(groups, r):
         "location": clean_text(r.get("location"), 256),
         "leads": leads_for(r.get("remind")),
     })
-    save_group_events(group["id"], events)
+    save_group_events(group, events)
     return "Event created"
 
 
@@ -686,7 +759,7 @@ def edit(groups, r):
     uid = clean_text(event.get("seriesId"), 160)
     if not uid:
         raise Failure("Calendar for Omarchy cannot name that local event.")
-    source_events = read_group_events(group["id"])
+    source_events = read_group_events(group)
     idx = next((i for i, ev in enumerate(source_events) if ev["uid"] == uid), None)
     if idx is None:
         raise Failure("That local event is no longer there. Refresh and try again.")
@@ -715,17 +788,17 @@ def edit(groups, r):
     moving_to = clean_text(changes.get("calendarId"), 64)
     if moving_to and moving_to != group["id"]:
         dest = find_group(groups, moving_to)
-        dest_events = read_group_events(dest["id"])
+        dest_events = read_group_events(dest)
         if len(dest_events) >= EVENT_LIMIT:
             raise Failure("That local group has too many events.")
         dest_events = [ev for ev in dest_events if ev["uid"] != uid]
         dest_events.append(updated)
-        save_group_events(dest["id"], dest_events)
+        save_group_events(dest, dest_events)
         del source_events[idx]
-        save_group_events(group["id"], source_events)
+        save_group_events(group, source_events)
     else:
         source_events[idx] = updated
-        save_group_events(group["id"], source_events)
+        save_group_events(group, source_events)
     return "Event updated"
 
 
@@ -735,11 +808,11 @@ def delete(groups, r):
     uid = clean_text(event.get("seriesId"), 160)
     if not uid:
         raise Failure("Calendar for Omarchy cannot name that local event.")
-    events = read_group_events(group["id"])
+    events = read_group_events(group)
     kept = [ev for ev in events if ev["uid"] != uid]
     if len(kept) == len(events):
         raise Failure("That local event is no longer there. Refresh and try again.")
-    save_group_events(group["id"], kept)
+    save_group_events(group, kept)
     return "Event deleted"
 
 
@@ -790,7 +863,13 @@ def main(argv):
         if action == "probe":
             emit([{"ok": True, "groups": len(groups)}])
         elif action == "list":
-            emit([[{"id": g["id"], "name": g["name"], "color": g["color"]} for g in groups]])
+            emit([[{
+                "id": g["id"],
+                "name": g["name"],
+                "color": g["color"],
+                "path": display_path(group_ics_path(g)),
+                "customPath": bool(g.get("path")),
+            } for g in groups]])
         elif action == "calendars":
             emit([[{"id": g["id"], "name": g["name"], "color": g["color"], "kind": "normal", "owned": True} for g in groups]])
         elif action == "weeks":

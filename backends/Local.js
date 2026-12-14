@@ -86,17 +86,25 @@ function parseList(output) {
   for (var i = 0; i < answer.length && out.length < 50; i++) {
     var g = answer[i]
     if (!g || !isGroupId(g.id)) continue
-    out.push({
+    var item = {
       id: String(g.id),
       name: String(g.name || "").substr(0, 128),
       color: String(g.color || "").substr(0, 32)
-    })
+    }
+    if (g.path !== undefined) item.path = String(g.path || "").substr(0, 512)
+    if (g.customPath !== undefined) item.customPath = g.customPath === true
+    out.push(item)
   }
   return out
 }
 
-function addGroupCommand(name, context) {
-  return { command: helper(context, "add-group"), input: JSON.stringify({ name: String(name || "") }) }
+function addGroupCommand(name, pathOrContext, maybeContext) {
+  var hasPath = maybeContext !== undefined
+  var customPath = hasPath ? String(pathOrContext || "").replace(/^\s+|\s+$/g, "") : ""
+  var context = hasPath ? maybeContext : pathOrContext
+  var payload = { name: String(name || "") }
+  if (customPath !== "") payload.path = customPath
+  return { command: helper(context, "add-group"), input: JSON.stringify(payload) }
 }
 
 function renameGroupCommand(id, name, context) {

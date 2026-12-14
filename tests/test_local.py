@@ -279,6 +279,88 @@ class CliMain(LocalTestBase):
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(lines[0])["ok"])
 
+    def test_custom_ics_path_autocreate_existing_validation_and_safe_remove(self):
+        groups = local_mod.ensure_store()
+
+        # 1. Auto-create missing custom .ics in a new subdirectory + CRUD events
+        auto_path = os.path.join(self.home.name, "my-cals", "proyectos.ics")
+        code, lines = self.run_cli(["add-group"], json.dumps({"name": "Proyectos", "path": auto_path}))
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isfile(auto_path))
+        self.assertEqual(os.stat(auto_path).st_mode & 0o777, 0o600)
+
+        code, lines = self.run_cli(["list"])
+        self.assertEqual(code, 0)
+        listed = json.loads(lines[0])
+        proj = next(g for g in listed if g["name"] == "Proyectos")
+        self.assertTrue(proj["customPath"])
+        self.assertEqual(proj["path"], local_mod.display_path(auto_path))
+
+        groups = local_mod.ensure_store()
+        local_mod.create(groups, {
+            "title": "Entrega",
+            "date": "2026-10-19",
+            "startTime": "10:00",
+            "endTime": "11:00",
+            "timeZone": "Europe/Berlin",
+            "calendarId": proj["id"],
+        })
+        evs = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"]
+        self.assertEqual([e["title"] for e in evs], ["Entrega"])
+        local_mod.edit(groups, {
+            "event": {"seriesId": evs[0]["id"], "calendarId": proj["id"]},
+            "scope": "all",
+            "changes": {"title": "Entrega final"},
+        })
+        evs = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"]
+        self.assertEqual([e["title"] for e in evs], ["Entrega final"])
+        local_mod.delete(groups, {"event": {"seriesId": evs[0]["id"], "calendarId": proj["id"]}})
+        self.assertEqual(local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"], [])
+
+        # 2. Existing valid .ics is preserved and new events are added alongside
+        existing_path = os.path.join(self.home.name, "existing.ics")
+        with open(existing_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+                "BEGIN:VEVENT\r\nUID:keep-me@example\r\nDTSTAMP:20261001T000000Z\r\n"
+                "DTSTART;VALUE=DATE:20261020\r\nDTEND;VALUE=DATE:20261021\r\nSUMMARY:Previo\r\n"
+                "END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        local_mod.add_group({"name": "Existente", "path": "file://" + existing_path})
+        groups = local_mod.ensure_store()
+        ex_group = next(g for g in groups if g["name"] == "Existente")
+        local_mod.create(groups, {
+            "title": "Nuevo",
+            "date": "2026-10-21",
+            "allDay": True,
+            "calendarId": ex_group["id"],
+        })
+        titles = sorted(e["title"] for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"])
+        self.assertEqual(titles, ["Nuevo", "Previo"])
+
+        # 3. Removing a custom-path group keeps the external .ics file intact
+        local_mod.remove_group(ex_group["id"])
+        self.assertTrue(os.path.isfile(existing_path))
+        self.assertFalse(any(g["id"] == ex_group["id"] for g in local_mod.ensure_store()))
+
+        # 4. Reject invalid, relative, non-.ics, symlink, non-VCALENDAR, remote file://, duplicate paths
+        bad_text = os.path.join(self.home.name, "notcal.ics")
+        with open(bad_text, "w", encoding="utf-8") as handle:
+            handle.write("hello world\n")
+        sym_path = os.path.join(self.home.name, "link.ics")
+        os.symlink(existing_path, sym_path)
+        for bad in (
+            "relative/cal.ics",
+            os.path.join(self.home.name, "cal.txt"),
+            os.path.join(self.home.name, ".ics"),
+            "file://evil.example/a.ics",
+            sym_path,
+            bad_text,
+            auto_path,
+        ):
+            with self.assertRaises(local_mod.Failure):
+                local_mod.add_group({"name": "Bad-" + str(abs(hash(bad))), "path": bad})
+
 
 if __name__ == "__main__":
     report = io.StringIO()

@@ -193,15 +193,20 @@ Calendar for Omarchy also ships writable **Local** calendar groups so you can
 create, edit, move and delete manual events directly from the panel or the
 quick-add card without editing any files by hand.
 
-- **Storage**: group metadata lives in `~/.config/omacal/local.json`, and each
-  group stores its events in `~/.config/omacal/local/<id>.ics` (mode `600`,
-  written atomically).
+- **Storage**: by default, group metadata lives in `~/.config/omacal/local.json`
+  and each group stores its events in `~/.config/omacal/local/<id>.ics` (mode `600`,
+  written atomically). You can also enter a custom `.ics` path (such as
+  `~/calendars/work.ics` or `file:///…/work.ics`) when adding a group: if the file
+  does not exist yet it is created automatically; if it already contains a valid
+  iCalendar, its existing events are preserved.
 - **Seed groups**: on first run, three empty groups are created:
   `Universidad`, `Trabajo`, and `Personal`.
 - **Managing groups**: in **Settings** (`S`) under **Local groups**, you can
-  add groups, rename a group inline (keeping its id, color and events), or
-  remove a group with confirmation. Removing a group deletes both the group and
-  all its events; the last remaining group cannot be removed.
+  add groups (with an optional custom `.ics` path), rename a group inline (keeping
+  its id, color and events), or remove a group with confirmation. Removing a
+  default group deletes both the group and its managed `.ics` file; removing a
+  custom-path group detaches it while keeping the external `.ics` file on disk.
+  The last remaining group cannot be removed.
 - **Coexistence with feeds**: if you have a read-only feed with the same name
   (configured in `~/.config/omacal/feeds.json`),
   that feed and its source `.ics` file are never modified. The local group

@@ -185,15 +185,21 @@ FocusScope {
     return trimmed
   }
 
+  function suggestedGroupSlug(raw) {
+    var slug = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+    return slug !== "" ? slug : "calendar"
+  }
+
   function addGroup() {
     if (groupWriter.running) return
     var name = validGroupName(groupNameField.text, "")
     if (name === "") return
+    var path = groupPathField.text.replace(/^\s+|\s+$/g, "")
     root.groupError = ""
     root.groupNote = ""
     root.renamingGroupId = ""
     root.confirmingGroupId = ""
-    var write = Local.addGroupCommand(name, root.feedContext)
+    var write = Local.addGroupCommand(name, path, root.feedContext)
     groupWriter.run(write.command, write.input)
   }
 
@@ -259,6 +265,7 @@ FocusScope {
   function groupChangeFinished(ok, message) {
     if (ok) {
       groupNameField.text = ""
+      groupPathField.text = ""
       root.renamingGroupId = ""
       root.confirmingGroupId = ""
       root.groupNote = message
@@ -548,6 +555,21 @@ FocusScope {
           }
         }
 
+        Text {
+          visible: !groupRow.renaming && !groupRow.confirming && Boolean(groupRow.modelData.path)
+          anchors.left: groupPill.right
+          anchors.leftMargin: Style.space(8)
+          anchors.right: groupRenameBtn.left
+          anchors.rightMargin: Style.space(8)
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          elide: Text.ElideMiddle
+          text: groupRow.modelData.path || ""
+          color: Qt.darker(root.foreground, 1.6)
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
         Button {
           id: groupRenameBtn
           visible: !groupRow.renaming && !groupRow.confirming
@@ -643,7 +665,9 @@ FocusScope {
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
           elide: Text.ElideRight
-          text: "Delete \"" + groupRow.modelData.name + "\" and all its events?"
+          text: groupRow.modelData.customPath
+            ? "Remove \"" + groupRow.modelData.name + "\"? The .ics file will be kept."
+            : "Delete \"" + groupRow.modelData.name + "\" and all its events?"
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -687,12 +711,23 @@ FocusScope {
 
       KeyField {
         id: groupNameField
-        width: Style.space(220)
+        width: Style.space(110)
         maximumLength: 128
-        placeholderText: "New group name"
+        placeholderText: "Group name"
         foreground: root.foreground
         font.family: root.fontFamily
         onAccepted: if (text !== "") root.addGroup()
+        keyHandler: function(event) { if (event.key === Qt.Key_Escape) { root.closed(); event.accepted = true } }
+      }
+
+      KeyField {
+        id: groupPathField
+        width: Style.space(220)
+        maximumLength: 512
+        placeholderText: "Auto .ics, or e.g. ~/" + root.suggestedGroupSlug(groupNameField.text) + ".ics"
+        foreground: root.foreground
+        font.family: root.fontFamily
+        onAccepted: if (groupNameField.text.replace(/^\s+|\s+$/g, "") !== "") root.addGroup()
         keyHandler: function(event) { if (event.key === Qt.Key_Escape) { root.closed(); event.accepted = true } }
       }
 
@@ -712,7 +747,7 @@ FocusScope {
     Note {
       text: root.groupError !== "" ? root.groupError
         : (root.groupNote !== "" ? root.groupNote
-          : "Local writable groups stored in ~/.config/omacal/local/ (mode 600). Deleting a group removes the group and all its events.")
+          : "Leave the .ics path blank to auto-create one in ~/.config/omacal/local/ (mode 600), or enter a custom .ics path (created automatically if missing). Removing a custom-path group keeps its .ics file.")
       color: root.groupError !== "" ? Commons.Color.urgent : Qt.darker(root.foreground, 1.8)
     }
 

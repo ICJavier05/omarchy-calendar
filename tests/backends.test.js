@@ -181,6 +181,11 @@ test('Local writes carry what was typed on stdin, never in the command', () => {
   const addGroup = Local.addGroupCommand(privateText, context)
   assert.ok(!addGroup.command.join('\n').includes(privateText))
   assert.equal(JSON.parse(addGroup.input).name, privateText)
+  assert.equal(JSON.parse(addGroup.input).path, undefined)
+  const addCustomGroup = Local.addGroupCommand(privateText, '~/cal/' + privateText + '.ics', context)
+  assert.ok(!addCustomGroup.command.join('\n').includes(privateText))
+  assert.equal(JSON.parse(addCustomGroup.input).name, privateText)
+  assert.equal(JSON.parse(addCustomGroup.input).path, '~/cal/' + privateText + '.ics')
   const renameGroup = Local.renameGroupCommand('g0123456789abcdef', privateText, context)
   assert.ok(!renameGroup.command.join('\n').includes(privateText))
   assert.equal(JSON.parse(renameGroup.input).id, 'g0123456789abcdef')
@@ -199,6 +204,8 @@ test('Local answers, list parsing and delete checks follow backend contract', ()
   assert.ok(!Local.canDelete({ seriesId: 'u1@omacal.local', calendarId: 'g0123456789abcdef', recurring: true }))
   assert.deepEqual(Local.parseList('[{"id":"g0123456789abcdef","name":"Trabajo","color":"orange"},{"id":"bad"}]'),
     [{ id: 'g0123456789abcdef', name: 'Trabajo', color: 'orange' }])
+  assert.deepEqual(Local.parseList('[{"id":"g0123456789abcdef","name":"Notas","color":"teal","path":"~/cal/notas.ics","customPath":true}]'),
+    [{ id: 'g0123456789abcdef', name: 'Notas', color: 'teal', path: '~/cal/notas.ics', customPath: true }])
 })
 
 console.log(`ok backends [${process.env.TZ || 'local'}]: ${count} cases`)
