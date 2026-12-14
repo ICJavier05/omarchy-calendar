@@ -25,8 +25,8 @@ import "Calendar.js" as Cal
 // calendar data, since reminders have to fire with this panel closed.
 Panel {
   id: root
-  moduleName: "crmne.omacal"
-  ipcTarget: "crmne.omacal"
+  moduleName: "io.github.icjavier05.omarchy-calendar"
+  ipcTarget: "io.github.icjavier05.omarchy-calendar"
   manageIpc: false
 
   property var anchorItem: null

@@ -26,7 +26,7 @@ Item {
   property var manifest: null
   property bool opened: false
 
-  readonly property string moduleName: "crmne.omacal"
+  readonly property string moduleName: "io.github.icjavier05.omarchy-calendar"
 
   property var calendars: []
   property bool busy: false

@@ -26,7 +26,7 @@ import "backends/HeyApi.js" as Api
 // comes through that service's Source; everything it computes, through Cal.
 BarWidget {
   id: root
-  moduleName: "crmne.omacal"
+  moduleName: "io.github.icjavier05.omarchy-calendar"
 
   property date displayDate: clock.date
 
@@ -693,7 +693,7 @@ BarWidget {
   }
 
   IpcHandler {
-    target: "crmne.omacal"
+    target: "io.github.icjavier05.omarchy-calendar"
 
     function refresh(): void { root.refresh() }
     function cycleFormat(): void { root.cycleFormat() }

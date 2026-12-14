@@ -176,7 +176,7 @@ ShellRoot {
   //      with every service answering and nothing behind them.
   QtObject {
     id: host
-    property var settings: ({ id: "crmne.omacal", barEvent: "soon", googleEnabled: true, timeFormat: "24" })
+    property var settings: ({ id: "io.github.icjavier05.omarchy-calendar", barEvent: "soon", googleEnabled: true, timeFormat: "24" })
     property date displayDate: shell.now
     property bool hour24: true
     property var events: shell.sampleEvents
@@ -290,7 +290,7 @@ ShellRoot {
           anchors.centerIn: parent
           height: parent.height
           bar: fakeBar
-          settings: ({ id: "crmne.omacal", barEvent: "soon", timeFormat: "24", notifications: false,
+          settings: ({ id: "io.github.icjavier05.omarchy-calendar", barEvent: "soon", timeFormat: "24", notifications: false,
             heyEnabled: false, googleEnabled: false, feedsEnabled: false, liveSync: false })
         }
 

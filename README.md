@@ -7,8 +7,9 @@ laid over it: [HEY](https://hey.com), Google Calendar, and any calendar
 published as an `.ics` feed, side by side (see [Calendars](#calendars)).
 
 Calendar for Omarchy was called OmaCal until 1.2.1. It was renamed so it is
-not mistaken for [x3me's OmaCal app](https://omacal.app). Installs keep
-updating as before: the plugin id is still `crmne.omacal`.
+not mistaken for [x3me's OmaCal app](https://omacal.app). The upstream plugin id
+is `crmne.omacal`; this fork uses `io.github.icjavier05.omarchy-calendar` so it
+can be installed alongside or independently in the marketplace.
 
 ![Calendar for Omarchy's panel: the month grid with per-calendar chips, and the selected day](screenshots/panel.png)
 
@@ -229,11 +230,11 @@ center section stays put when hover-only widgets appear:
 
 ```jsonc
 // ~/.config/omarchy/shell.json
-{ "bar": { "centerAnchor": "crmne.omacal" } }
+{ "bar": { "centerAnchor": "io.github.icjavier05.omarchy-calendar" } }
 ```
 
-Update with `omarchy plugin update crmne.omacal`. Remove with
-`omarchy plugin remove crmne.omacal`, then `omarchy plugin enable
+Update with `omarchy plugin update io.github.icjavier05.omarchy-calendar`. Remove with
+`omarchy plugin remove io.github.icjavier05.omarchy-calendar`, then `omarchy plugin enable
 omarchy.clock` and set `centerAnchor` back to `omarchy.clock`. Removing it
 touches nothing in your calendar.
 
@@ -361,7 +362,7 @@ calendar. Omarchy does not draw settings screens for plugin widgets yet, so
 they live there. Tab walks them, arrows pick, Enter applies, Esc goes back.
 Each change is saved to the widget's entry in `~/.config/omarchy/shell.json`
 at once, so it can be edited there too, or set from a terminal with
-`omarchy bar set crmne.omacal barBold true`.
+`omarchy bar set io.github.icjavier05.omarchy-calendar barBold true`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -446,9 +447,9 @@ omarchy plugin validate .
 
 Plugin code under `~/.config/omarchy/plugins` hot-reloads on save, but not
 through a symlink: when developing from a linked checkout, load changes with
-`omarchy-restart-shell`. `omarchy-shell shell toggle crmne.omacal` opens the
-quick-add card; `omarchy-shell crmne.omacal open` the panel, and
-`omarchy-shell crmne.omacal settings` its settings.
+`omarchy-restart-shell`. `omarchy-shell shell toggle io.github.icjavier05.omarchy-calendar` opens the
+quick-add card; `omarchy-shell io.github.icjavier05.omarchy-calendar open` the panel, and
+`omarchy-shell io.github.icjavier05.omarchy-calendar settings` its settings.
 
 `Model.js` is Omarchy's and stays stock. `Calendar.js` holds the calendar
 model, and `backends/` the services; both run under plain node, and the

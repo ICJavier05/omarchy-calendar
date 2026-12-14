@@ -51,8 +51,8 @@ ShellRoot {
 
   Plugin.BarWidget {
     id: widget
-    moduleName: "crmne.omacal"
-    settings: ({ id: "crmne.omacal", googleEnabled: true, notifications: false, liveSync: false, refreshIntervalSec: 30 })
+    moduleName: "io.github.icjavier05.omarchy-calendar"
+    settings: ({ id: "io.github.icjavier05.omarchy-calendar", googleEnabled: true, notifications: false, liveSync: false, refreshIntervalSec: 30 })
     onWriteFinished: function(ok, message) {
       if (!ok) { root.fail("write " + root.phase + ": " + message); return }
       root.phase++
