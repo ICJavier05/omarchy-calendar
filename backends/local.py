@@ -6,8 +6,8 @@ per group under ~/.config/omacal/local/ (or a validated custom .ics path).
 Writes preserve unedited .ics components and fields, mark recurring events
 (RRULE/RDATE/RECURRENCE-ID) read-only, serialize reads/writes via
 ~/.config/omacal/.local.lock (flock), and journal cross-calendar moves via
-~/.config/omacal/.move-journal.json (+ sibling .move-*.ics payload files) for
-crash-durable recovery.
+~/.config/omacal/.move-journal.json (+ .move-source.ics) with SHA-256 state
+verification so recovery never overwrites edits made by another application.
 
   local.py probe                 {"ok": true, "groups": 3}
   local.py list                  [{id, name, color}]
@@ -21,6 +21,7 @@ crash-durable recovery.
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -191,16 +192,28 @@ def store_lock():
         finally:
             _LOCK_STACK.pop()
         return
-    os.makedirs(base_dir(), mode=0o700, exist_ok=True)
-    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = None
     try:
+        os.makedirs(base_dir(), mode=0o700, exist_ok=True)
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
         fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise Failure("Calendar for Omarchy could not lock local calendar storage at %s." % lp) from None
     except BaseException:
-        os.close(fd)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise
     _LOCK_STACK.append((lp, fd))
     try:
@@ -227,7 +240,36 @@ def fsync_dir(path):
         pass
 
 
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def bytes_sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def text_sha256(text):
+    return bytes_sha256(text.encode("utf-8"))
+
+
+def file_sha256(path):
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(ICS_LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Failure("Could not read local calendar %s." % path) from None
+    if len(raw) > ICS_LIMIT:
+        raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
+    return bytes_sha256(raw)
+
+
+def valid_sha256(value):
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
+
+
 def atomic_write(path, content):
+    data = content if isinstance(content, bytes) else content.encode("utf-8")
     parent = os.path.dirname(path)
     mode = 0o600
     base_real = canonical_path(base_dir())
@@ -242,10 +284,10 @@ def atomic_write(path, content):
         os.makedirs(parent, mode=0o700, exist_ok=True)
         fd, temporary = tempfile.mkstemp(dir=parent, prefix=".local.")
         os.fchmod(fd, mode)
-        handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        handle = os.fdopen(fd, "wb")
         fd = None
         with handle:
-            handle.write(content)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -273,19 +315,18 @@ def move_payload_path(name):
     return os.path.join(base_dir(), ".move-%s.ics" % name)
 
 
-def write_move_journal(source_path, dest_path, new_dest, new_source, dest_existed, dest_backup):
-    atomic_write(move_payload_path("dest"), new_dest)
+def write_move_journal(source_path, dest_path, new_source, dest_existed,
+                       source_before_hash, source_after_hash, dest_before_hash, dest_after_hash):
     atomic_write(move_payload_path("source"), new_source)
-    if dest_existed:
-        atomic_write(move_payload_path("backup"), dest_backup)
-    else:
-        try:
-            os.unlink(move_payload_path("backup"))
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-    meta = {"sourcePath": source_path, "destPath": dest_path, "destExisted": bool(dest_existed)}
+    meta = {
+        "sourcePath": source_path,
+        "destPath": dest_path,
+        "destExisted": bool(dest_existed),
+        "sourceBeforeHash": source_before_hash,
+        "sourceAfterHash": source_after_hash,
+        "destBeforeHash": dest_before_hash if dest_existed else None,
+        "destAfterHash": dest_after_hash,
+    }
     atomic_write(move_journal_path(), json.dumps(meta, ensure_ascii=False))
 
 
@@ -305,7 +346,7 @@ def remove_move_journal():
             pass
 
 
-def _read_payload_file(path):
+def _read_payload_bytes(path):
     try:
         with open(path, "rb") as handle:
             raw = handle.read(ICS_LIMIT + 1)
@@ -313,37 +354,7 @@ def _read_payload_file(path):
         return None
     if len(raw) > ICS_LIMIT:
         return None
-    return raw.decode("utf-8", "replace")
-
-
-def _apply_move_and_finalize(source_path, dest_path, new_dest, new_source, dest_existed, dest_backup, recovering=False):
-    try:
-        atomic_write(dest_path, new_dest)
-    except (Failure, OSError):
-        if not recovering:
-            remove_move_journal()
-        raise
-    try:
-        atomic_write(source_path, new_source)
-    except (Failure, OSError):
-        if recovering:
-            raise Failure("A previous calendar move could not finish updating the source calendar; retry when both files are writable.") from None
-        try:
-            if dest_existed:
-                if not isinstance(dest_backup, str):
-                    raise Failure("Missing destination backup during rollback.")
-                atomic_write(dest_path, dest_backup)
-            else:
-                try:
-                    os.unlink(dest_path)
-                    fsync_dir(dest_path)
-                except FileNotFoundError:
-                    pass
-        except (Failure, OSError):
-            raise Failure("Could not move event and destination rollback also failed; check both local calendars.") from None
-        remove_move_journal()
-        raise Failure("Could not move event: source calendar could not be updated; destination was restored.") from None
-    remove_move_journal()
+    return raw
 
 
 def recover_pending_move():
@@ -366,17 +377,56 @@ def recover_pending_move():
         source_path = data.get("sourcePath")
         dest_path = data.get("destPath")
         dest_existed = data["destExisted"]
-        if not is_valid_ics_path(source_path) or not is_valid_ics_path(dest_path) \
+        source_before_hash = data.get("sourceBeforeHash")
+        source_after_hash = data.get("sourceAfterHash")
+        dest_before_hash = data.get("destBeforeHash")
+        dest_after_hash = data.get("destAfterHash")
+        hashes_ok = (
+            valid_sha256(source_before_hash)
+            and valid_sha256(source_after_hash)
+            and source_before_hash != source_after_hash
+            and valid_sha256(dest_after_hash)
+            and (valid_sha256(dest_before_hash) and dest_before_hash != dest_after_hash if dest_existed else dest_before_hash is None)
+        )
+        if not hashes_ok or not is_valid_ics_path(source_path) or not is_valid_ics_path(dest_path) \
                 or canonical_path(source_path) == canonical_path(dest_path):
             raise Failure("A previous calendar move journal is invalid; check %s." % jp)
-        if not os.path.exists(source_path) or (dest_existed and not os.path.exists(dest_path)):
-            raise Failure("A previous calendar move is waiting for its calendar files to be available.")
-        new_dest = _read_payload_file(move_payload_path("dest"))
-        new_source = _read_payload_file(move_payload_path("source"))
-        dest_backup = _read_payload_file(move_payload_path("backup")) if dest_existed else None
-        if new_dest is None or new_source is None or (dest_existed and dest_backup is None):
-            raise Failure("A previous calendar move journal is incomplete; check %s." % jp)
-        _apply_move_and_finalize(source_path, dest_path, new_dest, new_source, dest_existed, dest_backup, recovering=True)
+
+        s_cur = file_sha256(source_path)
+        d_cur = file_sha256(dest_path)
+
+        s_state = "before" if s_cur == source_before_hash else ("after" if s_cur == source_after_hash else "other")
+        d_before = (d_cur == dest_before_hash) if dest_existed else (d_cur is None)
+        d_state = "before" if d_before else ("after" if d_cur == dest_after_hash else "other")
+
+        # Never overwrite a file whose current bytes do not match the expected
+        # pre-move state recorded when this transaction began.
+        if d_state == "before" and s_state != "after":
+            # Crash happened before destination was written; neither file needs changes.
+            remove_move_journal()
+            return
+        if s_state == "after" and d_state != "before":
+            # Both writes had already completed before crash (even if another app edited dest later).
+            remove_move_journal()
+            return
+        if s_state == "before" and d_state == "after":
+            # Crash happened strictly between writing dest and updating source, and
+            # neither file was modified externally: complete only the source update.
+            new_source_bytes = _read_payload_bytes(move_payload_path("source"))
+            if new_source_bytes is None or bytes_sha256(new_source_bytes) != source_after_hash:
+                raise Failure("A previous calendar move journal payload is incomplete or corrupted; check %s." % jp)
+            try:
+                atomic_write(source_path, new_source_bytes)
+            except (Failure, OSError):
+                raise Failure("A previous calendar move could not finish updating the source calendar; retry when writable.") from None
+            remove_move_journal()
+            return
+
+        raise Failure(
+            "An interrupted calendar move no longer matches the expected file states "
+            "(external edits or missing file); refusing to overwrite. Check both calendars "
+            "and remove %s once resolved." % jp
+        )
 
 
 def empty_ics():
@@ -761,18 +811,23 @@ def parse_component(component):
     }
 
 
-def read_raw_ics(group_or_id):
+def read_raw_ics_bytes(group_or_id):
     path = group_ics_path(group_or_id)
     try:
         with open(path, "rb") as handle:
             raw = handle.read(ICS_LIMIT + 1)
     except FileNotFoundError:
-        return False, ""
+        return False, b""
     except OSError:
         raise Failure("Could not read local calendar %s." % path) from None
     if len(raw) > ICS_LIMIT:
         raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
-    return True, raw.decode("utf-8", "replace")
+    return True, raw
+
+
+def read_raw_ics(group_or_id):
+    exists, raw = read_raw_ics_bytes(group_or_id)
+    return exists, raw.decode("utf-8", "replace") if exists else ""
 
 
 def read_group_events(group_or_id):
@@ -1232,7 +1287,10 @@ def create(groups, r):
             "recurring": False,
             "entries": vevent_entries_from_event(new_ev),
         })
-        atomic_write(group_ics_path(group), serialize_calendar_doc(doc))
+        serialized = serialize_calendar_doc(doc)
+        if len(serialized.encode("utf-8")) > ICS_LIMIT:
+            raise Failure("Local calendar would exceed the size limit.")
+        atomic_write(group_ics_path(group), serialized)
     return "Event created"
 
 
@@ -1246,7 +1304,8 @@ def edit(groups, r):
         current_groups = _locked_groups(groups)
         group = find_group(current_groups, event.get("calendarId"))
         source_path = group_ics_path(group)
-        _, source_raw = read_raw_ics(group)
+        _, source_raw_bytes = read_raw_ics_bytes(group)
+        source_raw = source_raw_bytes.decode("utf-8", "replace")
         source_doc = parse_calendar_doc(source_raw)
         matches = [(i, b) for i, b in enumerate(source_doc["blocks"]) if b["kind"] == "vevent" and b["uid"] == uid]
         if not matches:
@@ -1291,7 +1350,8 @@ def edit(groups, r):
             dest_path = group_ics_path(dest)
             if canonical_path(dest_path) == canonical_path(source_path):
                 raise Failure("Source and destination calendars use the same .ics file.")
-            dest_existed, dest_raw = read_raw_ics(dest)
+            dest_existed, dest_raw_bytes = read_raw_ics_bytes(dest)
+            dest_raw = dest_raw_bytes.decode("utf-8", "replace") if dest_existed else ""
             dest_doc = parse_calendar_doc(dest_raw)
             if any(b["kind"] == "vevent" and b["uid"] == uid for b in dest_doc["blocks"]):
                 raise Failure("The destination calendar already contains an event with that ID.")
@@ -1308,12 +1368,49 @@ def edit(groups, r):
                 raise Failure("Destination calendar would exceed the size limit.")
             del source_doc["blocks"][block_idx]
             new_source_text = serialize_calendar_doc(source_doc)
+            if len(new_source_text.encode("utf-8")) > ICS_LIMIT:
+                raise Failure("Source calendar would exceed the size limit.")
 
-            write_move_journal(source_path, dest_path, new_dest_text, new_source_text, dest_existed, dest_raw)
-            _apply_move_and_finalize(source_path, dest_path, new_dest_text, new_source_text, dest_existed, dest_raw)
+            source_before_hash = bytes_sha256(source_raw_bytes)
+            source_after_hash = text_sha256(new_source_text)
+            dest_before_hash = bytes_sha256(dest_raw_bytes) if dest_existed else None
+            dest_after_hash = text_sha256(new_dest_text)
+
+            write_move_journal(
+                source_path, dest_path, new_source_text, dest_existed,
+                source_before_hash, source_after_hash, dest_before_hash, dest_after_hash,
+            )
+            try:
+                atomic_write(dest_path, new_dest_text)
+            except (Failure, OSError):
+                remove_move_journal()
+                raise
+            try:
+                atomic_write(source_path, new_source_text)
+            except (Failure, OSError):
+                # Only roll back destination if no external app modified it since our write.
+                if file_sha256(dest_path) != dest_after_hash:
+                    raise Failure("Could not move event: source failed and destination was modified externally; refusing to overwrite destination.") from None
+                try:
+                    if dest_existed:
+                        atomic_write(dest_path, dest_raw_bytes)
+                    else:
+                        try:
+                            os.unlink(dest_path)
+                            fsync_dir(dest_path)
+                        except FileNotFoundError:
+                            pass
+                except (Failure, OSError):
+                    raise Failure("Could not move event and destination rollback also failed; check both local calendars.") from None
+                remove_move_journal()
+                raise Failure("Could not move event: source calendar could not be updated; destination was restored.") from None
+            remove_move_journal()
         else:
             block["entries"] = patched_entries
-            atomic_write(source_path, serialize_calendar_doc(source_doc))
+            serialized = serialize_calendar_doc(source_doc)
+            if len(serialized.encode("utf-8")) > ICS_LIMIT:
+                raise Failure("Local calendar would exceed the size limit.")
+            atomic_write(source_path, serialized)
     return "Event updated"
 
 
@@ -1333,7 +1430,10 @@ def delete(groups, r):
         if len(matches) > 1 or matches[0][1].get("recurring"):
             raise Failure("Recurring events in external .ics files cannot be deleted here.")
         del doc["blocks"][matches[0][0]]
-        atomic_write(group_ics_path(group), serialize_calendar_doc(doc))
+        serialized = serialize_calendar_doc(doc)
+        if len(serialized.encode("utf-8")) > ICS_LIMIT:
+            raise Failure("Local calendar would exceed the size limit.")
+        atomic_write(group_ics_path(group), serialized)
     return "Event deleted"
 
 

@@ -592,7 +592,13 @@ class CliMain(LocalTestBase):
         empty = local_mod.empty_ics()
         local_mod.atomic_write(uni_path, moved_ics)
         local_mod.atomic_write(trab_path, moved_ics)
-        local_mod.write_move_journal(uni_path, trab_path, moved_ics, empty, True, dst_ics)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, True,
+            local_mod.text_sha256(moved_ics),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(dst_ics),
+            local_mod.text_sha256(moved_ics),
+        )
 
         # A fresh process starting up must complete the interrupted move before reading
         script = os.path.join(here, "..", "backends", "local.py")
@@ -612,7 +618,7 @@ class CliMain(LocalTestBase):
         self.assertEqual(week["events"][0]["calendar_id"], trab["id"])
         self.assertEqual(local_mod.read_group_events(uni), [])
         self.assertFalse(os.path.exists(local_mod.move_journal_path()))
-        self.assertFalse(os.path.exists(local_mod.move_payload_path("dest")))
+        self.assertFalse(os.path.exists(local_mod.move_payload_path("source")))
 
     def test_bom_alarms_schedule_none_symlinks_and_dest_missing_rollback(self):
         groups = local_mod.ensure_store()
@@ -739,15 +745,29 @@ class CliMain(LocalTestBase):
             })
 
         # 2. Recovery when destExisted=True but dest is missing (unmounted mountpoint) must NOT create phantom file
+        empty = local_mod.empty_ics()
         missing_dest = os.path.join(self.home.name, "unmounted", "cal.ics")
-        local_mod.write_move_journal(uni_path, missing_dest, src_ev, local_mod.empty_ics(), True, multi_dest)
+        local_mod.write_move_journal(
+            uni_path, missing_dest, empty, True,
+            local_mod.text_sha256(src_ev),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(multi_dest),
+            local_mod.text_sha256(src_ev),
+        )
         with self.assertRaises(local_mod.Failure):
             local_mod.recover_pending_move()
         self.assertFalse(os.path.exists(missing_dest))
         self.assertTrue(os.path.exists(local_mod.move_journal_path()))
 
         # 3. Recovery when source write fails must NOT roll back dest or delete journal
-        local_mod.write_move_journal(uni_path, trab_path, src_ev, local_mod.empty_ics(), True, multi_dest)
+        local_mod.atomic_write(trab_path, src_ev)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, True,
+            local_mod.text_sha256(src_ev),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(multi_dest),
+            local_mod.text_sha256(src_ev),
+        )
         real_atomic_write = local_mod.atomic_write
 
         def fail_src(path, content):
@@ -778,6 +798,168 @@ class CliMain(LocalTestBase):
                 local_mod.atomic_write(os.path.join(ro_dir, "blocked.ics"), local_mod.empty_ics())
         finally:
             os.chmod(ro_dir, 0o700)
+
+    def test_recovery_verifies_file_hashes_and_never_overwrites_external_edits(self):
+        groups = local_mod.ensure_store()
+        uni, trab, _ = groups
+        uni_path = local_mod.group_ics_path(uni)
+        trab_path = local_mod.group_ics_path(trab)
+        empty = local_mod.empty_ics()
+
+        src_before = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:ext-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:Original\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        dst_before = empty
+        dst_after = src_before
+        external_dest_edit = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OtherApp//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:other-app@example.com\r\nDTSTAMP:20261002T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261021\r\nDTEND;VALUE=DATE:20261022\r\nSUMMARY:External App Edit\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        external_src_edit = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OtherApp//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:other-src@example.com\r\nDTSTAMP:20261002T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261022\r\nDTEND;VALUE=DATE:20261023\r\nSUMMARY:External Src Edit\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+
+        # Case A: external app edited destination while source is still before -> refuse overwrite
+        local_mod.atomic_write(uni_path, src_before)
+        local_mod.atomic_write(trab_path, external_dest_edit)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, True,
+            local_mod.text_sha256(src_before),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(dst_before),
+            local_mod.text_sha256(dst_after),
+        )
+        with self.assertRaises(local_mod.Failure):
+            local_mod.recover_pending_move()
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["External App Edit"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Original"])
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+
+        # Case B: external app edited source while dest is after -> refuse overwrite
+        local_mod.atomic_write(uni_path, external_src_edit)
+        local_mod.atomic_write(trab_path, dst_after)
+        with self.assertRaises(local_mod.Failure):
+            local_mod.recover_pending_move()
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["External Src Edit"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["Original"])
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+
+        # Case C: crash happened BEFORE dest write and another app edited source -> clean up journal, touch neither file
+        local_mod.atomic_write(uni_path, external_src_edit)
+        local_mod.atomic_write(trab_path, dst_before)
+        local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["External Src Edit"])
+        self.assertEqual(local_mod.read_group_events(trab), [])
+
+        # Case D: crash happened AFTER both writes and another app later edited dest -> clean up journal, preserve external dest edit
+        local_mod.atomic_write(uni_path, empty)
+        local_mod.atomic_write(trab_path, external_dest_edit)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, True,
+            local_mod.text_sha256(src_before),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(dst_before),
+            local_mod.text_sha256(dst_after),
+        )
+        local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["External App Edit"])
+        self.assertEqual(local_mod.read_group_events(uni), [])
+
+        # Case E: live in-process rollback refuses to overwrite dest if modified externally between writes
+        local_mod.atomic_write(uni_path, src_before)
+        local_mod.atomic_write(trab_path, dst_before)
+        real_atomic_write = local_mod.atomic_write
+
+        def tamper_dest_and_fail_source(path, content):
+            if path == uni_path:
+                real_atomic_write(trab_path, external_dest_edit)
+                raise local_mod.Failure("simulated source failure")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = tamper_dest_and_fail_source
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "ext-1@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": trab["id"]},
+                })
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["External App Edit"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Original"])
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        local_mod.remove_move_journal()
+
+        # Case F: corrupted .move-source.ics payload hash rejected without modifying source
+        local_mod.atomic_write(uni_path, src_before)
+        local_mod.atomic_write(trab_path, dst_after)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, True,
+            local_mod.text_sha256(src_before),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(dst_before),
+            local_mod.text_sha256(dst_after),
+        )
+        local_mod.atomic_write(local_mod.move_payload_path("source"), "CORRUPTED")
+        with self.assertRaises(local_mod.Failure):
+            local_mod.recover_pending_move()
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Original"])
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        local_mod.remove_move_journal()
+
+        # Case G: destExisted=False crash recovery after dest write completes source update cleanly
+        local_mod.atomic_write(uni_path, src_before)
+        local_mod.atomic_write(trab_path, dst_after)
+        local_mod.write_move_journal(
+            uni_path, trab_path, empty, False,
+            local_mod.text_sha256(src_before),
+            local_mod.text_sha256(empty),
+            None,
+            local_mod.text_sha256(dst_after),
+        )
+        local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual(local_mod.read_group_events(uni), [])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["Original"])
+
+        # Case H: rollback write failure surfaces explicit dual-failure message and keeps journal
+        local_mod.atomic_write(uni_path, src_before)
+        local_mod.atomic_write(trab_path, dst_before)
+        calls = {"dest_writes": 0}
+
+        def fail_src_and_rollback(path, content):
+            if path == trab_path:
+                calls["dest_writes"] += 1
+                if calls["dest_writes"] == 2:
+                    raise local_mod.Failure("rollback write failed")
+            if path == uni_path:
+                raise local_mod.Failure("source write failed")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_src_and_rollback
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "ext-1@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": trab["id"]},
+                })
+            self.assertIn("rollback also failed", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        local_mod.remove_move_journal()
 
 
 if __name__ == "__main__":
