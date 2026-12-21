@@ -724,7 +724,7 @@ FocusScope {
         id: groupPathField
         width: Style.space(220)
         maximumLength: 512
-        placeholderText: "Auto .ics, or e.g. ~/" + root.suggestedGroupSlug(groupNameField.text) + ".ics"
+        placeholderText: "Import .ics (optional), e.g. ~/" + root.suggestedGroupSlug(groupNameField.text) + ".ics"
         foreground: root.foreground
         font.family: root.fontFamily
         onAccepted: if (groupNameField.text.replace(/^\s+|\s+$/g, "") !== "") root.addGroup()
@@ -747,7 +747,7 @@ FocusScope {
     Note {
       text: root.groupError !== "" ? root.groupError
         : (root.groupNote !== "" ? root.groupNote
-          : "Leave the .ics path blank to auto-create one in ~/.config/omacal/local/ (mode 600), or enter a custom .ics path (created automatically if missing). Removing a custom-path group keeps its .ics file.")
+          : "Leave the .ics path blank to create a new calendar in ~/.config/omacal/local/ (mode 600), or enter an existing .ics file to import a managed copy (the original file is never modified). For live read-only external .ics files, use Calendar feeds below.")
       color: root.groupError !== "" ? Commons.Color.urgent : Qt.darker(root.foreground, 1.8)
     }
 

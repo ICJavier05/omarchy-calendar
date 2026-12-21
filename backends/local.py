@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Calendar for Omarchy's local writable calendar helper (backends/Local.js runs it).
 
-Keeps writable calendar groups in ~/.config/omacal/local.json and one .ics file
-per group under ~/.config/omacal/local/ (or a validated custom .ics path).
+Keeps writable calendar groups in ~/.config/omacal/local.json and one private
+.ics file per group under ~/.config/omacal/local/ (mode 600). Adding a group
+can optionally import a copy from an existing .ics file without modifying the
+original file. Any legacy external-path group in local.json is kept read-only.
 Writes preserve unedited .ics components and fields, mark recurring events
 (RRULE/RDATE/RECURRENCE-ID) read-only, serialize reads/writes via
 ~/.config/omacal/.local.lock (flock), and journal cross-calendar moves via
-~/.config/omacal/.move-journal.json (+ .move-source.ics for managed sources)
-with SHA-256 state verification. Moves involving shared external .ics files
-preserve the journal for manual resolution instead of rewriting shared files
-during recovery or rollback.
+~/.config/omacal/.move-journal.json (+ .move-source.ics) with SHA-256 state
+verification. External files outside ~/.config/omacal/ are never written.
 
   local.py probe                 {"ok": true, "groups": 3}
   local.py list                  [{id, name, color}]
@@ -146,7 +146,7 @@ def clean_custom_path(raw):
     if not base.lower().endswith(".ics") or len(base) <= 4:
         raise Failure("Give a .ics file path (for example ~/calendars/work.ics).")
     if os.path.islink(path):
-        raise Failure("Custom .ics path cannot be a symlink.")
+        raise Failure("That .ics path cannot be a symlink.")
     if os.path.isdir(path):
         raise Failure("That path is a folder, not a .ics file.")
     if os.path.exists(path) and not os.path.isfile(path):
@@ -180,12 +180,28 @@ def is_valid_ics_path(path):
 def is_managed_path(path):
     if not is_valid_ics_path(path):
         return False
-    c_dir = canonical_path(calendars_dir())
+    b_dir = base_dir()
+    cal_dir = calendars_dir()
+    if os.path.islink(b_dir) or os.path.islink(cal_dir):
+        return False
+    base_real = canonical_path(b_dir)
+    c_dir = canonical_path(cal_dir)
+    if c_dir != os.path.join(base_real, "local"):
+        return False
     c_path = canonical_path(path)
     if os.path.dirname(c_path) != c_dir:
         return False
     base = os.path.basename(c_path)
     return base.endswith(".ics") and valid_group_id(base[:-4])
+
+
+def is_writable_group(group):
+    return (
+        isinstance(group, dict)
+        and not group.get("path")
+        and valid_group_id(group.get("id"))
+        and is_managed_path(group_ics_path(group))
+    )
 
 
 def lock_path():
@@ -207,8 +223,10 @@ def store_lock():
         return
     fd = None
     try:
+        if os.path.islink(base_dir()):
+            raise OSError("base_dir is a symlink")
         os.makedirs(base_dir(), mode=0o700, exist_ok=True)
-        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -283,14 +301,15 @@ def valid_sha256(value):
 
 def atomic_write(path, content):
     data = content if isinstance(content, bytes) else content.encode("utf-8")
-    parent = os.path.dirname(path)
+    b_dir = base_dir()
+    if os.path.islink(b_dir) or os.path.islink(path):
+        raise Failure("Calendar for Omarchy only writes inside its managed storage directory.")
+    base_real = canonical_path(b_dir)
+    target_real = canonical_path(path)
+    if not target_real.startswith(base_real + os.sep):
+        raise Failure("Calendar for Omarchy only writes inside its managed storage directory.")
+    parent = os.path.dirname(target_real)
     mode = 0o600
-    base_real = canonical_path(base_dir())
-    if not canonical_path(path).startswith(base_real + os.sep):
-        try:
-            mode = os.stat(path).st_mode & 0o777
-        except OSError:
-            mode = 0o600
     temporary = None
     fd = None
     try:
@@ -303,7 +322,7 @@ def atomic_write(path, content):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        os.replace(temporary, target_real)
         temporary = None
         fsync_dir(parent)
     except OSError:
@@ -550,7 +569,7 @@ def add_group(request):
     if not isinstance(request, dict):
         raise Failure("Calendar for Omarchy could not read that group.")
     name = clean_group_name(request.get("name"))
-    custom_path = clean_custom_path(request.get("path"))
+    import_path = clean_custom_path(request.get("path"))
     with store_lock():
         groups = ensure_store()
         if len(groups) >= MAX_GROUPS:
@@ -559,25 +578,24 @@ def add_group(request):
             raise Failure("A group named “%s” already exists." % name)
         gid = new_group_id()
         entry = {"id": gid, "name": name, "color": next_color(groups)}
-        if custom_path:
-            if any(canonical_path(group_ics_path(g)) == canonical_path(custom_path) for g in groups):
-                raise Failure("Another local group already uses that .ics file.")
-            if os.path.exists(custom_path):
-                try:
-                    with open(custom_path, "rb") as handle:
-                        raw = handle.read(ICS_LIMIT + 1)
-                except OSError:
-                    raise Failure("Could not read existing .ics file %s." % custom_path) from None
-                if len(raw) > ICS_LIMIT:
-                    raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
-                text = raw.decode("utf-8", "replace").lstrip("\ufeff")
-                if not re.search(r"(?im)^BEGIN:VCALENDAR\s*$", text):
-                    raise Failure("That existing file is not a valid .ics calendar.")
-            else:
-                atomic_write(custom_path, empty_ics())
-            entry["path"] = custom_path
-        else:
-            atomic_write(group_ics_path(gid), empty_ics())
+        if import_path:
+            if not os.path.exists(import_path):
+                raise Failure("That .ics file does not exist. Leave the path blank to create a new local calendar.")
+            try:
+                with open(import_path, "rb") as handle:
+                    raw = handle.read(ICS_LIMIT + 1)
+            except OSError:
+                raise Failure("Could not read existing .ics file %s." % import_path) from None
+            if len(raw) > ICS_LIMIT:
+                raise Failure("A local calendar is larger than Calendar for Omarchy will read.")
+            text = raw.decode("utf-8", "replace").lstrip("\ufeff")
+            if not re.search(r"(?im)^BEGIN:VCALENDAR\s*$", text):
+                raise Failure("That existing file is not a valid .ics calendar.")
+            atomic_write(group_ics_path(gid), raw)
+            groups.append(entry)
+            save_groups(groups)
+            return "Imported “%s”." % name
+        atomic_write(group_ics_path(gid), empty_ics())
         groups.append(entry)
         save_groups(groups)
         return "Added “%s”." % name
@@ -615,12 +633,14 @@ def remove_group(group_id):
         kept = [g for g in groups if g["id"] != group_id]
         save_groups(kept)
         if not target.get("path"):
-            try:
-                os.unlink(group_ics_path(target))
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+            target_path = group_ics_path(target)
+            if is_managed_path(target_path):
+                try:
+                    os.unlink(target_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
         return "Removed “%s”." % target["name"]
 
 
@@ -1192,7 +1212,7 @@ def project_event(ev, group):
         "status": "",
         "reminders": [(begins - dt.timedelta(seconds=s)).astimezone(dt.timezone.utc).isoformat() for s in leads],
         "reminder_leads": leads,
-        "editable": not recurring,
+        "editable": not recurring and is_writable_group(group),
     }
 
 
@@ -1314,6 +1334,8 @@ def create(groups, r):
     with store_lock():
         current_groups = _locked_groups(groups)
         group = find_group(current_groups, r.get("calendarId"))
+        if not is_writable_group(group):
+            raise Failure("External .ics calendars are read-only. Import a local copy under Local groups to edit.")
         _, raw_text = read_raw_ics(group)
         doc = parse_calendar_doc(raw_text)
         if sum(1 for b in doc["blocks"] if b["kind"] == "vevent") >= EVENT_LIMIT:
@@ -1340,6 +1362,8 @@ def edit(groups, r):
     with store_lock():
         current_groups = _locked_groups(groups)
         group = find_group(current_groups, event.get("calendarId"))
+        if not is_writable_group(group):
+            raise Failure("External .ics calendars are read-only. Import a local copy under Local groups to edit.")
         source_path = group_ics_path(group)
         _, source_raw_bytes = read_raw_ics_bytes(group)
         source_raw = source_raw_bytes.decode("utf-8", "replace")
@@ -1348,7 +1372,7 @@ def edit(groups, r):
         if not matches:
             raise Failure("That local event is no longer there. Refresh and try again.")
         if len(matches) > 1 or matches[0][1].get("recurring"):
-            raise Failure("Recurring events in external .ics files cannot be edited here.")
+            raise Failure("Recurring events in imported .ics calendars cannot be edited here.")
         block_idx, block = matches[0]
 
         parsed_events = [parse_component(c) for c in components("\r\n".join(line for _, lines in block["entries"] for line in lines))]
@@ -1356,7 +1380,7 @@ def edit(groups, r):
         if parsed_ev is None:
             raise Failure("That local event is no longer there. Refresh and try again.")
         if parsed_ev.get("recurring"):
-            raise Failure("Recurring events in external .ics files cannot be edited here.")
+            raise Failure("Recurring events in imported .ics calendars cannot be edited here.")
 
         updated = dict(parsed_ev)
         if "title" in changes:
@@ -1384,6 +1408,8 @@ def edit(groups, r):
         moving_to = clean_text(changes.get("calendarId"), 64)
         if moving_to and moving_to != group["id"]:
             dest = find_group(current_groups, moving_to)
+            if not is_writable_group(dest):
+                raise Failure("External .ics calendars are read-only. Import a local copy under Local groups to edit.")
             dest_path = group_ics_path(dest)
             if canonical_path(dest_path) == canonical_path(source_path):
                 raise Failure("Source and destination calendars use the same .ics file.")
@@ -1413,13 +1439,10 @@ def edit(groups, r):
             dest_before_hash = bytes_sha256(dest_raw_bytes) if dest_existed else None
             dest_after_hash = text_sha256(new_dest_text)
 
-            source_managed = not group.get("path") and is_managed_path(source_path)
-            dest_managed = not dest.get("path") and is_managed_path(dest_path)
-
             write_move_journal(
                 source_path, dest_path, new_source_text, dest_existed,
                 source_before_hash, source_after_hash, dest_before_hash, dest_after_hash,
-                source_managed=source_managed,
+                source_managed=True,
             )
             try:
                 atomic_write(dest_path, new_dest_text)
@@ -1429,12 +1452,6 @@ def edit(groups, r):
             try:
                 atomic_write(source_path, new_source_text)
             except (Failure, OSError):
-                if not dest_managed:
-                    raise Failure(
-                        "Could not finish moving event because the source calendar could not be updated; "
-                        "destination %s is a shared calendar file so automatic rollback was skipped. "
-                        "Check both calendars and remove %s once resolved." % (dest_path, move_journal_path())
-                    ) from None
                 # Destination is plugin-managed under store_lock(); verify its hash before restoring.
                 if file_sha256(dest_path) != dest_after_hash:
                     raise Failure("Could not move event: source failed and destination was modified externally; refusing to overwrite destination.") from None
@@ -1469,13 +1486,15 @@ def delete(groups, r):
     with store_lock():
         current_groups = _locked_groups(groups)
         group = find_group(current_groups, event.get("calendarId"))
+        if not is_writable_group(group):
+            raise Failure("External .ics calendars are read-only. Import a local copy under Local groups to edit.")
         _, raw_text = read_raw_ics(group)
         doc = parse_calendar_doc(raw_text)
         matches = [(i, b) for i, b in enumerate(doc["blocks"]) if b["kind"] == "vevent" and b["uid"] == uid]
         if not matches:
             raise Failure("That local event is no longer there. Refresh and try again.")
         if len(matches) > 1 or matches[0][1].get("recurring"):
-            raise Failure("Recurring events in external .ics files cannot be deleted here.")
+            raise Failure("Recurring events in imported .ics calendars cannot be deleted here.")
         del doc["blocks"][matches[0][0]]
         serialized = serialize_calendar_doc(doc)
         if len(serialized.encode("utf-8")) > ICS_LIMIT:
@@ -1539,7 +1558,7 @@ def main(argv):
                 "customPath": bool(g.get("path")),
             } for g in groups]])
         elif action == "calendars":
-            emit([[{"id": g["id"], "name": g["name"], "color": g["color"], "kind": "normal", "owned": True} for g in groups]])
+            emit([[{"id": g["id"], "name": g["name"], "color": g["color"], "kind": "normal", "owned": is_writable_group(g)} for g in groups]])
         elif action == "weeks":
             if not keys:
                 raise Failure("No weeks to read.")

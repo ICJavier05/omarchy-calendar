@@ -280,24 +280,29 @@ class CliMain(LocalTestBase):
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(lines[0])["ok"])
 
-    def test_custom_ics_path_autocreate_existing_validation_and_safe_remove(self):
+    def test_import_ics_creates_managed_copy_and_never_modifies_external_file(self):
         groups = local_mod.ensure_store()
 
-        # 1. Auto-create missing custom .ics in a new subdirectory + CRUD events
-        auto_path = os.path.join(self.home.name, "my-cals", "proyectos.ics")
-        code, lines = self.run_cli(["add-group"], json.dumps({"name": "Proyectos", "path": auto_path}))
-        self.assertEqual(code, 0)
-        self.assertTrue(os.path.isfile(auto_path))
-        self.assertEqual(os.stat(auto_path).st_mode & 0o777, 0o600)
+        # 1. Non-existent import path is rejected and does NOT create an external file
+        missing_path = os.path.join(self.home.name, "my-cals", "proyectos.ics")
+        code, lines = self.run_cli(["add-group"], json.dumps({"name": "Proyectos", "path": missing_path}))
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.exists(missing_path))
 
+        # Blank path creates a new managed .ics under ~/.config/omacal/local/ (mode 600)
+        code, lines = self.run_cli(["add-group"], json.dumps({"name": "Proyectos"}))
+        self.assertEqual(code, 0)
         code, lines = self.run_cli(["list"])
         self.assertEqual(code, 0)
         listed = json.loads(lines[0])
         proj = next(g for g in listed if g["name"] == "Proyectos")
-        self.assertTrue(proj["customPath"])
-        self.assertEqual(proj["path"], local_mod.display_path(auto_path))
-
+        self.assertFalse(proj["customPath"])
         groups = local_mod.ensure_store()
+        proj_group = next(g for g in groups if g["id"] == proj["id"])
+        proj_path = local_mod.group_ics_path(proj_group)
+        self.assertTrue(local_mod.is_managed_path(proj_path))
+        self.assertEqual(os.stat(proj_path).st_mode & 0o777, 0o600)
+
         local_mod.create(groups, {
             "title": "Entrega",
             "date": "2026-10-19",
@@ -318,18 +323,27 @@ class CliMain(LocalTestBase):
         local_mod.delete(groups, {"event": {"seriesId": evs[0]["id"], "calendarId": proj["id"]}})
         self.assertEqual(local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"], [])
 
-        # 2. Existing valid .ics is preserved and new events are added alongside
+        # 2. Importing an existing valid .ics copies it into managed storage and never modifies the original
         existing_path = os.path.join(self.home.name, "existing.ics")
+        original_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:keep-me@example\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261020\r\nDTEND;VALUE=DATE:20261021\r\nSUMMARY:Previo\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
         with open(existing_path, "w", encoding="utf-8", newline="") as handle:
-            handle.write(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
-                "BEGIN:VEVENT\r\nUID:keep-me@example\r\nDTSTAMP:20261001T000000Z\r\n"
-                "DTSTART;VALUE=DATE:20261020\r\nDTEND;VALUE=DATE:20261021\r\nSUMMARY:Previo\r\n"
-                "END:VEVENT\r\nEND:VCALENDAR\r\n"
-            )
-        local_mod.add_group({"name": "Existente", "path": "file://" + existing_path})
+            handle.write(original_ics)
+        orig_mtime = os.stat(existing_path).st_mtime_ns
+
+        msg = local_mod.add_group({"name": "Existente", "path": "file://" + existing_path})
+        self.assertIn("Imported", msg)
         groups = local_mod.ensure_store()
         ex_group = next(g for g in groups if g["name"] == "Existente")
+        self.assertNotIn("path", ex_group)
+        ex_managed_path = local_mod.group_ics_path(ex_group)
+        self.assertTrue(local_mod.is_managed_path(ex_managed_path))
+        self.assertEqual(os.stat(ex_managed_path).st_mode & 0o777, 0o600)
+
         local_mod.create(groups, {
             "title": "Nuevo",
             "date": "2026-10-21",
@@ -339,12 +353,18 @@ class CliMain(LocalTestBase):
         titles = sorted(e["title"] for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"])
         self.assertEqual(titles, ["Nuevo", "Previo"])
 
-        # 3. Removing a custom-path group keeps the external .ics file intact
+        # Original external file must remain completely untouched
+        with open(existing_path, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), original_ics)
+        self.assertEqual(os.stat(existing_path).st_mtime_ns, orig_mtime)
+
+        # 3. Removing the imported group deletes only its managed copy and keeps the external .ics intact
         local_mod.remove_group(ex_group["id"])
+        self.assertFalse(os.path.exists(ex_managed_path))
         self.assertTrue(os.path.isfile(existing_path))
         self.assertFalse(any(g["id"] == ex_group["id"] for g in local_mod.ensure_store()))
 
-        # 4. Reject invalid, relative, non-.ics, symlink, non-VCALENDAR, remote file://, duplicate paths
+        # 4. Reject invalid, relative, non-.ics, symlink, non-VCALENDAR, remote file://, missing paths
         bad_text = os.path.join(self.home.name, "notcal.ics")
         with open(bad_text, "w", encoding="utf-8") as handle:
             handle.write("hello world\n")
@@ -357,12 +377,12 @@ class CliMain(LocalTestBase):
             "file://evil.example/a.ics",
             sym_path,
             bad_text,
-            auto_path,
+            missing_path,
         ):
             with self.assertRaises(local_mod.Failure):
                 local_mod.add_group({"name": "Bad-" + str(abs(hash(bad))), "path": bad})
 
-    def test_custom_ics_preserves_unrelated_components_and_event_fields(self):
+    def test_imported_ics_preserves_unrelated_components_and_event_fields(self):
         groups = local_mod.ensure_store()
         uni = groups[0]
         rich_path = os.path.join(self.home.name, "rich.ics")
@@ -412,6 +432,8 @@ class CliMain(LocalTestBase):
         local_mod.add_group({"name": "External", "path": rich_path})
         groups = local_mod.ensure_store()
         ext = next(g for g in groups if g["name"] == "External")
+        ext_managed_path = local_mod.group_ics_path(ext)
+        self.assertTrue(local_mod.is_managed_path(ext_managed_path))
 
         weeks = local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"]
         rec = next(e for e in weeks if e["id"] == "rec-1@example.com")
@@ -427,14 +449,14 @@ class CliMain(LocalTestBase):
         with self.assertRaises(local_mod.Failure):
             local_mod.delete(groups, {"event": {"seriesId": "rec-1@example.com", "calendarId": ext["id"]}})
 
-        # Creating a new event preserves headers, VTIMEZONE, VTODO, RRULE, and extra VEVENT fields
+        # Creating a new event preserves headers, VTIMEZONE, VTODO, RRULE, and extra VEVENT fields in managed copy
         local_mod.create(groups, {
             "title": "Added",
             "date": "2026-10-22",
             "allDay": True,
             "calendarId": ext["id"],
         })
-        with open(rich_path, "r", encoding="utf-8") as handle:
+        with open(ext_managed_path, "r", encoding="utf-8") as handle:
             after_create = handle.read()
         for expected in (
             "X-WR-CALNAME:Rich External",
@@ -459,7 +481,7 @@ class CliMain(LocalTestBase):
             "scope": "all",
             "changes": {"title": "Workshop Updated", "calendarId": uni["id"]},
         })
-        with open(rich_path, "r", encoding="utf-8") as handle:
+        with open(ext_managed_path, "r", encoding="utf-8") as handle:
             after_move_src = handle.read()
         self.assertNotIn("plain-1@example.com", after_move_src)
         self.assertIn("rec-1@example.com", after_move_src)
@@ -477,14 +499,16 @@ class CliMain(LocalTestBase):
         ):
             self.assertIn(expected, after_move_dest)
 
-        # Deleting the created event leaves remaining data untouched
+        # Deleting the created event leaves remaining data untouched and external file unchanged
         added = next(e for e in local_mod.read_weeks(groups, ["2026-10-19"])[0]["events"] if e["title"] == "Added")
         local_mod.delete(groups, {"event": {"seriesId": added["id"], "calendarId": ext["id"]}})
-        with open(rich_path, "r", encoding="utf-8") as handle:
+        with open(ext_managed_path, "r", encoding="utf-8") as handle:
             after_delete = handle.read()
         self.assertNotIn("SUMMARY:Added", after_delete)
         self.assertIn("RRULE:FREQ=WEEKLY;COUNT=3", after_delete)
         self.assertIn("BEGIN:VTODO", after_delete)
+        with open(rich_path, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), rich_ics)
 
     def test_concurrent_writes_serialized_and_cross_calendar_move_rollback(self):
         groups = local_mod.ensure_store()
@@ -649,25 +673,21 @@ class CliMain(LocalTestBase):
         local_mod.add_group({"name": "BOMGroup", "path": bom_path})
         groups = local_mod.ensure_store()
         bom_group = next(g for g in groups if g["name"] == "BOMGroup")
-
-        # Duplicate via symlinked parent directory must be rejected
-        sym_dir = os.path.join(self.home.name, "ext-link")
-        os.symlink(ext_dir, sym_dir)
-        with self.assertRaises(local_mod.Failure):
-            local_mod.add_group({"name": "Alias", "path": os.path.join(sym_dir, "bom.ics")})
+        bom_managed_path = local_mod.group_ics_path(bom_group)
+        self.assertTrue(local_mod.is_managed_path(bom_managed_path))
 
         # RDATE event must be read-only
         with self.assertRaises(local_mod.Failure):
             local_mod.edit(groups, {"event": {"seriesId": "rdate-1@example.com", "calendarId": bom_group["id"]}, "changes": {"title": "No"}})
 
         # Edit with schedule=None, clear location, clear managed reminder:
-        # DURATION and unmanaged EMAIL VALARM must survive; external file mode 0640 preserved
+        # DURATION and unmanaged EMAIL VALARM survive in managed copy (mode 600); external file untouched (mode 640)
         local_mod.edit(groups, {
             "event": {"seriesId": "bom-uid@example.com", "calendarId": bom_group["id"]},
             "scope": "all",
             "changes": {"title": "BOM Edited", "location": "", "remind": "", "schedule": None},
         })
-        with open(bom_path, "r", encoding="utf-8") as handle:
+        with open(bom_managed_path, "r", encoding="utf-8") as handle:
             edited = handle.read()
         self.assertIn("SUMMARY:BOM Edited", edited)
         self.assertIn("DURATION:P1D", edited)
@@ -675,6 +695,9 @@ class CliMain(LocalTestBase):
         self.assertNotIn("TRIGGER:-PT10M", edited)
         self.assertIn("ACTION:EMAIL", edited)
         self.assertIn("TRIGGER;RELATED=END:-PT5M", edited)
+        self.assertEqual(os.stat(bom_managed_path).st_mode & 0o777, 0o600)
+        with open(bom_path, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), bom_ics)
         self.assertEqual(os.stat(bom_path).st_mode & 0o777, 0o640)
 
         # Moving a colliding UID into BOM-prefixed calendar must still be rejected
@@ -790,14 +813,33 @@ class CliMain(LocalTestBase):
         self.assertEqual(local_mod.read_group_events(uni), [])
         self.assertEqual([e["title"] for e in local_mod.read_group_events(trab)], ["First Cal"])
 
-        # 4. atomic_write wraps OSError from mkstemp/makedirs on read-only parent dir as Failure
-        ro_dir = os.path.join(self.home.name, "readonly")
+        # 4. atomic_write wraps OSError on read-only managed dir and refuses paths outside base_dir()
+        ro_dir = os.path.join(local_mod.base_dir(), "readonly")
         os.makedirs(ro_dir, mode=0o500)
         try:
             with self.assertRaises(local_mod.Failure):
                 local_mod.atomic_write(os.path.join(ro_dir, "blocked.ics"), local_mod.empty_ics())
         finally:
             os.chmod(ro_dir, 0o700)
+        outside = os.path.join(self.home.name, "outside.ics")
+        with self.assertRaises(local_mod.Failure):
+            local_mod.atomic_write(outside, local_mod.empty_ics())
+        self.assertFalse(os.path.exists(outside))
+        sym_inside = os.path.join(local_mod.calendars_dir(), "g0123456789abcdef.ics")
+        os.symlink(outside, sym_inside)
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.atomic_write(sym_inside, local_mod.empty_ics())
+            self.assertFalse(os.path.exists(outside))
+        finally:
+            os.unlink(sym_inside)
+
+        # Un-canonicalized '..' path through a nonexistent outside directory must not create it
+        outside_nonexistent = os.path.join(self.home.name, "should-not-exist")
+        tricky = os.path.join(outside_nonexistent, "..", "omacal", "local", "g0123456789abcdef.ics")
+        local_mod.atomic_write(tricky, local_mod.empty_ics())
+        self.assertFalse(os.path.exists(outside_nonexistent))
+        os.unlink(os.path.join(local_mod.calendars_dir(), "g0123456789abcdef.ics"))
 
     def test_recovery_verifies_file_hashes_and_never_overwrites_external_edits(self):
         groups = local_mod.ensure_store()
@@ -961,17 +1003,11 @@ class CliMain(LocalTestBase):
         self.assertTrue(os.path.exists(local_mod.move_journal_path()))
         local_mod.remove_move_journal()
 
-    def test_shared_calendar_move_preserves_journal_instead_of_overwriting(self):
+    def test_legacy_external_groups_are_read_only_and_journal_refuses_external_writes(self):
         groups = local_mod.ensure_store()
         uni = groups[0]
         uni_path = local_mod.group_ics_path(uni)
-        shared_src_path = os.path.join(self.home.name, "shared-src.ics")
-        shared_dst_path = os.path.join(self.home.name, "shared-dst.ics")
-        local_mod.add_group({"name": "SharedSrc", "path": shared_src_path})
-        local_mod.add_group({"name": "SharedDst", "path": shared_dst_path})
-        groups = local_mod.ensure_store()
-        shared_src = next(g for g in groups if g["name"] == "SharedSrc")
-        shared_dst = next(g for g in groups if g["name"] == "SharedDst")
+        ext_path = os.path.join(self.home.name, "legacy-shared.ics")
         empty = local_mod.empty_ics()
         ev_ics = (
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
@@ -979,14 +1015,76 @@ class CliMain(LocalTestBase):
             "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:Shared Event\r\n"
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         )
-        real_atomic_write = local_mod.atomic_write
+        with open(ext_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(ev_ics)
+        ext_mtime = os.stat(ext_path).st_mtime_ns
 
-        # 1. Interrupted move from shared source -> recovery preserves journal and never rewrites shared source
-        local_mod.atomic_write(shared_src_path, ev_ics)
+        # Inject a legacy local.json entry pointing to an external .ics file
+        legacy_gid = local_mod.new_group_id()
+        groups_with_legacy = groups + [{"id": legacy_gid, "name": "LegacyExt", "color": "teal", "path": ext_path}]
+        local_mod.save_groups(groups_with_legacy)
+
+        # 1. Legacy external group is exposed as read-only (owned=False, editable=False)
+        code, lines = self.run_cli(["calendars"])
+        self.assertEqual(code, 0)
+        cals = {c["id"]: c for c in json.loads(lines[0])}
+        self.assertFalse(cals[legacy_gid]["owned"])
+        self.assertTrue(cals[uni["id"]]["owned"])
+
+        loaded = local_mod.ensure_store()
+        evs = local_mod.read_weeks(loaded, ["2026-10-19"])[0]["events"]
+        legacy_ev = next(e for e in evs if e["calendar_id"] == legacy_gid)
+        self.assertFalse(legacy_ev["editable"])
+
+        # 2. All write operations targeting a legacy external group (create, edit, delete, move in/out) are rejected
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.create(loaded, {"title": "Blocked", "date": "2026-10-20", "allDay": True, "calendarId": legacy_gid})
+        self.assertIn("read-only", str(ctx.exception))
+
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.edit(loaded, {
+                "event": {"seriesId": "shared-1@example.com", "calendarId": legacy_gid},
+                "scope": "all",
+                "changes": {"title": "Changed"},
+            })
+        self.assertIn("read-only", str(ctx.exception))
+
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.edit(loaded, {
+                "event": {"seriesId": "shared-1@example.com", "calendarId": legacy_gid},
+                "scope": "all",
+                "changes": {"calendarId": uni["id"]},
+            })
+        self.assertIn("read-only", str(ctx.exception))
+
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.delete(loaded, {"event": {"seriesId": "shared-1@example.com", "calendarId": legacy_gid}})
+        self.assertIn("read-only", str(ctx.exception))
+
+        local_mod.atomic_write(uni_path, ev_ics)
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.edit(loaded, {
+                "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
+                "scope": "all",
+                "changes": {"calendarId": legacy_gid},
+            })
+        self.assertIn("read-only", str(ctx.exception))
+
+        # External file must remain byte-for-byte untouched
+        with open(ext_path, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), ev_ics)
+        self.assertEqual(os.stat(ext_path).st_mtime_ns, ext_mtime)
+
+        # 3. Removing a legacy external group detaches it without deleting the external .ics file
+        local_mod.remove_group(legacy_gid)
+        self.assertTrue(os.path.isfile(ext_path))
+        self.assertFalse(any(g["id"] == legacy_gid for g in local_mod.ensure_store()))
+
+        # 4. Defense-in-depth: legacy/tampered move journals referencing external paths never rewrite them
         local_mod.atomic_write(uni_path, ev_ics)
         local_mod.atomic_write(local_mod.move_payload_path("source"), "STALE")
         local_mod.write_move_journal(
-            shared_src_path, uni_path, empty, True,
+            ext_path, uni_path, empty, True,
             local_mod.text_sha256(ev_ics),
             local_mod.text_sha256(empty),
             local_mod.text_sha256(empty),
@@ -998,10 +1096,7 @@ class CliMain(LocalTestBase):
             local_mod.recover_pending_move()
         self.assertIn("shared calendar file", str(ctx.exception))
         self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
 
-        # Even if a journal falsely claims sourceManaged=True for an external path, is_managed_path blocks writes
         with open(local_mod.move_journal_path(), "r", encoding="utf-8") as handle:
             tampered = json.load(handle)
         tampered["sourceManaged"] = True
@@ -1010,173 +1105,60 @@ class CliMain(LocalTestBase):
         with self.assertRaises(local_mod.Failure) as ctx:
             local_mod.recover_pending_move()
         self.assertIn("shared calendar file", str(ctx.exception))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
 
-        # Invalid sourceManaged type is rejected; missing sourceManaged fails closed without rewriting
         tampered["sourceManaged"] = "yes"
         local_mod.atomic_write(local_mod.move_journal_path(), json.dumps(tampered))
         with self.assertRaises(local_mod.Failure) as ctx:
             local_mod.recover_pending_move()
         self.assertIn("invalid", str(ctx.exception))
+
         del tampered["sourceManaged"]
         tampered["sourcePath"] = uni_path
-        tampered["destPath"] = shared_dst_path
-        local_mod.atomic_write(shared_dst_path, ev_ics)
-        local_mod.atomic_write(uni_path, ev_ics)
+        tampered["destPath"] = ext_path
         local_mod.atomic_write(local_mod.move_journal_path(), json.dumps(tampered))
         with self.assertRaises(local_mod.Failure) as ctx:
             local_mod.recover_pending_move()
         self.assertIn("shared calendar file", str(ctx.exception))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
         local_mod.remove_move_journal()
+        with open(ext_path, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), ev_ics)
+        self.assertEqual(os.stat(ext_path).st_mtime_ns, ext_mtime)
 
-        # 2. Live move to shared dest (existing) when managed source write fails -> skip rollback, keep journal
-        local_mod.atomic_write(uni_path, ev_ics)
-        local_mod.atomic_write(shared_dst_path, empty)
-
-        def fail_uni(path, content):
-            if path == uni_path:
-                raise local_mod.Failure("managed source temporarily unwritable")
-            return real_atomic_write(path, content)
-
-        local_mod.atomic_write = fail_uni
-        try:
-            with self.assertRaises(local_mod.Failure) as ctx:
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": shared_dst["id"]},
-                })
-            self.assertIn("automatic rollback was skipped", str(ctx.exception))
-        finally:
-            local_mod.atomic_write = real_atomic_write
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
-
-        # Next recovery finishes updating managed source without touching shared dest
-        shared_dst_mtime_before = os.stat(shared_dst_path).st_mtime_ns
-        local_mod.recover_pending_move()
-        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual(local_mod.read_group_events(uni), [])
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
-        self.assertEqual(os.stat(shared_dst_path).st_mtime_ns, shared_dst_mtime_before)
-
-        # 3. Live move to newly-created shared dest (destExisted=False) when source fails -> do NOT unlink shared dest
-        local_mod.atomic_write(uni_path, ev_ics)
-        os.unlink(shared_dst_path)
-        local_mod.atomic_write = fail_uni
-        try:
-            with self.assertRaises(local_mod.Failure) as ctx:
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": shared_dst["id"]},
-                })
-            self.assertIn("automatic rollback was skipped", str(ctx.exception))
-        finally:
-            local_mod.atomic_write = real_atomic_write
-        self.assertTrue(os.path.exists(shared_dst_path))
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        local_mod.remove_move_journal()
-
-        # 4. Live move from shared source to managed dest when shared source write fails -> managed dest rolls back safely
-        local_mod.atomic_write(shared_src_path, ev_ics)
-        local_mod.atomic_write(uni_path, empty)
-
-        def fail_shared_src(path, content):
-            if path == shared_src_path:
-                raise local_mod.Failure("shared source write failed")
-            return real_atomic_write(path, content)
-
-        local_mod.atomic_write = fail_shared_src
-        try:
-            with self.assertRaises(local_mod.Failure) as ctx:
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": shared_src["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": uni["id"]},
-                })
-            self.assertIn("destination was restored", str(ctx.exception))
-        finally:
-            local_mod.atomic_write = real_atomic_write
-        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual(local_mod.read_group_events(uni), [])
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
-
-        # 5. Live shared->shared move failure skips rollback and subsequent recovery also preserves journal
-        local_mod.atomic_write(shared_src_path, ev_ics)
-        local_mod.atomic_write(shared_dst_path, empty)
-        local_mod.atomic_write = fail_shared_src
-        try:
-            with self.assertRaises(local_mod.Failure) as ctx:
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": shared_src["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": shared_dst["id"]},
-                })
-            self.assertIn("automatic rollback was skipped", str(ctx.exception))
-        finally:
-            local_mod.atomic_write = real_atomic_write
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        with self.assertRaises(local_mod.Failure) as ctx:
-            local_mod.recover_pending_move()
-        self.assertIn("shared calendar file", str(ctx.exception))
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
-        local_mod.remove_move_journal()
-
-        # 6. Custom-path group placed inside calendars_dir() with a managed-looking filename is still shared
-        inside_custom_path = os.path.join(local_mod.calendars_dir(), "g0123456789abcdef.ics")
-        self.assertTrue(local_mod.is_managed_path(inside_custom_path))
-        local_mod.add_group({"name": "InsideCustom", "path": inside_custom_path})
+        # 5. Symlinked calendars_dir() must fail is_managed_path/is_writable_group and remove_group must not unlink outside
+        ext_dir = os.path.join(self.home.name, "ext-cal-dir")
+        os.makedirs(ext_dir, exist_ok=True)
         groups = local_mod.ensure_store()
-        inside_custom = next(g for g in groups if g["name"] == "InsideCustom")
-        local_mod.atomic_write(uni_path, ev_ics)
-        local_mod.atomic_write(inside_custom_path, empty)
-        local_mod.atomic_write = fail_uni
+        victim = groups[1]
+        ext_victim = os.path.join(ext_dir, victim["id"] + ".ics")
+        with open(ext_victim, "w", encoding="utf-8", newline="") as handle:
+            handle.write(ev_ics)
+        cal_dir = local_mod.calendars_dir()
+        backup_cal_dir = cal_dir + ".bak"
+        os.rename(cal_dir, backup_cal_dir)
+        os.symlink(ext_dir, cal_dir)
         try:
-            with self.assertRaises(local_mod.Failure) as ctx:
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": inside_custom["id"]},
-                })
-            self.assertIn("automatic rollback was skipped", str(ctx.exception))
+            self.assertFalse(local_mod.is_managed_path(local_mod.group_ics_path(victim)))
+            self.assertFalse(local_mod.is_writable_group(victim))
+            self.assertFalse(local_mod.is_writable_group({"id": "bad"}))
+            local_mod.remove_group(victim["id"])
+            self.assertTrue(os.path.isfile(ext_victim))
         finally:
-            local_mod.atomic_write = real_atomic_write
-        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(inside_custom)], ["Shared Event"])
-        local_mod.remove_move_journal()
+            os.unlink(cal_dir)
+            os.rename(backup_cal_dir, cal_dir)
 
-        # Also as source: sourceManaged must be recorded False so recovery refuses to rewrite it
-        local_mod.atomic_write(inside_custom_path, ev_ics)
-        local_mod.atomic_write(shared_dst_path, empty)
-
-        def fail_inside_custom(path, content):
-            if path == inside_custom_path:
-                raise local_mod.Failure("inside custom source write failed")
-            return real_atomic_write(path, content)
-
-        local_mod.atomic_write = fail_inside_custom
+        # 6. Symlinked .local.lock must be rejected by store_lock() without following outside
+        lock_target = os.path.join(self.home.name, "outside-lock-target")
+        lp = local_mod.lock_path()
+        if os.path.exists(lp):
+            os.unlink(lp)
+        os.symlink(lock_target, lp)
         try:
             with self.assertRaises(local_mod.Failure):
-                local_mod.edit(groups, {
-                    "event": {"seriesId": "shared-1@example.com", "calendarId": inside_custom["id"]},
-                    "scope": "all",
-                    "changes": {"calendarId": shared_dst["id"]},
-                })
+                with local_mod.store_lock():
+                    pass
+            self.assertFalse(os.path.exists(lock_target))
         finally:
-            local_mod.atomic_write = real_atomic_write
-        with open(local_mod.move_journal_path(), "r", encoding="utf-8") as handle:
-            self.assertFalse(json.load(handle)["sourceManaged"])
-        with self.assertRaises(local_mod.Failure) as ctx:
-            local_mod.recover_pending_move()
-        self.assertIn("shared calendar file", str(ctx.exception))
-        self.assertEqual([e["title"] for e in local_mod.read_group_events(inside_custom)], ["Shared Event"])
-        local_mod.remove_move_journal()
+            os.unlink(lp)
 
 
 if __name__ == "__main__":
