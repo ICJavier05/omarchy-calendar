@@ -961,6 +961,223 @@ class CliMain(LocalTestBase):
         self.assertTrue(os.path.exists(local_mod.move_journal_path()))
         local_mod.remove_move_journal()
 
+    def test_shared_calendar_move_preserves_journal_instead_of_overwriting(self):
+        groups = local_mod.ensure_store()
+        uni = groups[0]
+        uni_path = local_mod.group_ics_path(uni)
+        shared_src_path = os.path.join(self.home.name, "shared-src.ics")
+        shared_dst_path = os.path.join(self.home.name, "shared-dst.ics")
+        local_mod.add_group({"name": "SharedSrc", "path": shared_src_path})
+        local_mod.add_group({"name": "SharedDst", "path": shared_dst_path})
+        groups = local_mod.ensure_store()
+        shared_src = next(g for g in groups if g["name"] == "SharedSrc")
+        shared_dst = next(g for g in groups if g["name"] == "SharedDst")
+        empty = local_mod.empty_ics()
+        ev_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:shared-1@example.com\r\nDTSTAMP:20261001T000000Z\r\n"
+            "DTSTART;VALUE=DATE:20261019\r\nDTEND;VALUE=DATE:20261020\r\nSUMMARY:Shared Event\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        real_atomic_write = local_mod.atomic_write
+
+        # 1. Interrupted move from shared source -> recovery preserves journal and never rewrites shared source
+        local_mod.atomic_write(shared_src_path, ev_ics)
+        local_mod.atomic_write(uni_path, ev_ics)
+        local_mod.atomic_write(local_mod.move_payload_path("source"), "STALE")
+        local_mod.write_move_journal(
+            shared_src_path, uni_path, empty, True,
+            local_mod.text_sha256(ev_ics),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(empty),
+            local_mod.text_sha256(ev_ics),
+            source_managed=False,
+        )
+        self.assertFalse(os.path.exists(local_mod.move_payload_path("source")))
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("shared calendar file", str(ctx.exception))
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
+
+        # Even if a journal falsely claims sourceManaged=True for an external path, is_managed_path blocks writes
+        with open(local_mod.move_journal_path(), "r", encoding="utf-8") as handle:
+            tampered = json.load(handle)
+        tampered["sourceManaged"] = True
+        local_mod.atomic_write(local_mod.move_payload_path("source"), empty)
+        local_mod.atomic_write(local_mod.move_journal_path(), json.dumps(tampered))
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("shared calendar file", str(ctx.exception))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+
+        # Invalid sourceManaged type is rejected; missing sourceManaged fails closed without rewriting
+        tampered["sourceManaged"] = "yes"
+        local_mod.atomic_write(local_mod.move_journal_path(), json.dumps(tampered))
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("invalid", str(ctx.exception))
+        del tampered["sourceManaged"]
+        tampered["sourcePath"] = uni_path
+        tampered["destPath"] = shared_dst_path
+        local_mod.atomic_write(shared_dst_path, ev_ics)
+        local_mod.atomic_write(uni_path, ev_ics)
+        local_mod.atomic_write(local_mod.move_journal_path(), json.dumps(tampered))
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("shared calendar file", str(ctx.exception))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
+        local_mod.remove_move_journal()
+
+        # 2. Live move to shared dest (existing) when managed source write fails -> skip rollback, keep journal
+        local_mod.atomic_write(uni_path, ev_ics)
+        local_mod.atomic_write(shared_dst_path, empty)
+
+        def fail_uni(path, content):
+            if path == uni_path:
+                raise local_mod.Failure("managed source temporarily unwritable")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_uni
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": shared_dst["id"]},
+                })
+            self.assertIn("automatic rollback was skipped", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(uni)], ["Shared Event"])
+
+        # Next recovery finishes updating managed source without touching shared dest
+        shared_dst_mtime_before = os.stat(shared_dst_path).st_mtime_ns
+        local_mod.recover_pending_move()
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual(local_mod.read_group_events(uni), [])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
+        self.assertEqual(os.stat(shared_dst_path).st_mtime_ns, shared_dst_mtime_before)
+
+        # 3. Live move to newly-created shared dest (destExisted=False) when source fails -> do NOT unlink shared dest
+        local_mod.atomic_write(uni_path, ev_ics)
+        os.unlink(shared_dst_path)
+        local_mod.atomic_write = fail_uni
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": shared_dst["id"]},
+                })
+            self.assertIn("automatic rollback was skipped", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(shared_dst_path))
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        local_mod.remove_move_journal()
+
+        # 4. Live move from shared source to managed dest when shared source write fails -> managed dest rolls back safely
+        local_mod.atomic_write(shared_src_path, ev_ics)
+        local_mod.atomic_write(uni_path, empty)
+
+        def fail_shared_src(path, content):
+            if path == shared_src_path:
+                raise local_mod.Failure("shared source write failed")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_shared_src
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": shared_src["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": uni["id"]},
+                })
+            self.assertIn("destination was restored", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertFalse(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual(local_mod.read_group_events(uni), [])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
+
+        # 5. Live shared->shared move failure skips rollback and subsequent recovery also preserves journal
+        local_mod.atomic_write(shared_src_path, ev_ics)
+        local_mod.atomic_write(shared_dst_path, empty)
+        local_mod.atomic_write = fail_shared_src
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": shared_src["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": shared_dst["id"]},
+                })
+            self.assertIn("automatic rollback was skipped", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("shared calendar file", str(ctx.exception))
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_src)], ["Shared Event"])
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(shared_dst)], ["Shared Event"])
+        local_mod.remove_move_journal()
+
+        # 6. Custom-path group placed inside calendars_dir() with a managed-looking filename is still shared
+        inside_custom_path = os.path.join(local_mod.calendars_dir(), "g0123456789abcdef.ics")
+        self.assertTrue(local_mod.is_managed_path(inside_custom_path))
+        local_mod.add_group({"name": "InsideCustom", "path": inside_custom_path})
+        groups = local_mod.ensure_store()
+        inside_custom = next(g for g in groups if g["name"] == "InsideCustom")
+        local_mod.atomic_write(uni_path, ev_ics)
+        local_mod.atomic_write(inside_custom_path, empty)
+        local_mod.atomic_write = fail_uni
+        try:
+            with self.assertRaises(local_mod.Failure) as ctx:
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": uni["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": inside_custom["id"]},
+                })
+            self.assertIn("automatic rollback was skipped", str(ctx.exception))
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        self.assertTrue(os.path.exists(local_mod.move_journal_path()))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(inside_custom)], ["Shared Event"])
+        local_mod.remove_move_journal()
+
+        # Also as source: sourceManaged must be recorded False so recovery refuses to rewrite it
+        local_mod.atomic_write(inside_custom_path, ev_ics)
+        local_mod.atomic_write(shared_dst_path, empty)
+
+        def fail_inside_custom(path, content):
+            if path == inside_custom_path:
+                raise local_mod.Failure("inside custom source write failed")
+            return real_atomic_write(path, content)
+
+        local_mod.atomic_write = fail_inside_custom
+        try:
+            with self.assertRaises(local_mod.Failure):
+                local_mod.edit(groups, {
+                    "event": {"seriesId": "shared-1@example.com", "calendarId": inside_custom["id"]},
+                    "scope": "all",
+                    "changes": {"calendarId": shared_dst["id"]},
+                })
+        finally:
+            local_mod.atomic_write = real_atomic_write
+        with open(local_mod.move_journal_path(), "r", encoding="utf-8") as handle:
+            self.assertFalse(json.load(handle)["sourceManaged"])
+        with self.assertRaises(local_mod.Failure) as ctx:
+            local_mod.recover_pending_move()
+        self.assertIn("shared calendar file", str(ctx.exception))
+        self.assertEqual([e["title"] for e in local_mod.read_group_events(inside_custom)], ["Shared Event"])
+        local_mod.remove_move_journal()
+
 
 if __name__ == "__main__":
     report = io.StringIO()

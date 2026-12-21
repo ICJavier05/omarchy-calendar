@@ -6,8 +6,10 @@ per group under ~/.config/omacal/local/ (or a validated custom .ics path).
 Writes preserve unedited .ics components and fields, mark recurring events
 (RRULE/RDATE/RECURRENCE-ID) read-only, serialize reads/writes via
 ~/.config/omacal/.local.lock (flock), and journal cross-calendar moves via
-~/.config/omacal/.move-journal.json (+ .move-source.ics) with SHA-256 state
-verification so recovery never overwrites edits made by another application.
+~/.config/omacal/.move-journal.json (+ .move-source.ics for managed sources)
+with SHA-256 state verification. Moves involving shared external .ics files
+preserve the journal for manual resolution instead of rewriting shared files
+during recovery or rollback.
 
   local.py probe                 {"ok": true, "groups": 3}
   local.py list                  [{id, name, color}]
@@ -175,6 +177,17 @@ def is_valid_ics_path(path):
     return True
 
 
+def is_managed_path(path):
+    if not is_valid_ics_path(path):
+        return False
+    c_dir = canonical_path(calendars_dir())
+    c_path = canonical_path(path)
+    if os.path.dirname(c_path) != c_dir:
+        return False
+    base = os.path.basename(c_path)
+    return base.endswith(".ics") and valid_group_id(base[:-4])
+
+
 def lock_path():
     return os.path.join(base_dir(), ".local.lock")
 
@@ -316,12 +329,25 @@ def move_payload_path(name):
 
 
 def write_move_journal(source_path, dest_path, new_source, dest_existed,
-                       source_before_hash, source_after_hash, dest_before_hash, dest_after_hash):
-    atomic_write(move_payload_path("source"), new_source)
+                       source_before_hash, source_after_hash, dest_before_hash, dest_after_hash,
+                       source_managed=None):
+    if source_managed is None:
+        source_managed = is_managed_path(source_path)
+    else:
+        source_managed = bool(source_managed) and is_managed_path(source_path)
+    source_payload = move_payload_path("source")
+    if source_managed:
+        atomic_write(source_payload, new_source)
+    else:
+        try:
+            os.unlink(source_payload)
+        except (FileNotFoundError, OSError):
+            pass
     meta = {
         "sourcePath": source_path,
         "destPath": dest_path,
         "destExisted": bool(dest_existed),
+        "sourceManaged": source_managed,
         "sourceBeforeHash": source_before_hash,
         "sourceAfterHash": source_after_hash,
         "destBeforeHash": dest_before_hash if dest_existed else None,
@@ -374,6 +400,8 @@ def recover_pending_move():
             raise Failure("A previous calendar move journal could not be read; check %s." % jp) from None
         if not isinstance(data, dict) or not isinstance(data.get("destExisted"), bool):
             raise Failure("A previous calendar move journal is invalid; check %s." % jp)
+        if "sourceManaged" in data and not isinstance(data["sourceManaged"], bool):
+            raise Failure("A previous calendar move journal is invalid; check %s." % jp)
         source_path = data.get("sourcePath")
         dest_path = data.get("destPath")
         dest_existed = data["destExisted"]
@@ -392,6 +420,8 @@ def recover_pending_move():
                 or canonical_path(source_path) == canonical_path(dest_path):
             raise Failure("A previous calendar move journal is invalid; check %s." % jp)
 
+        source_managed = (data.get("sourceManaged") is True) and is_managed_path(source_path)
+
         s_cur = file_sha256(source_path)
         d_cur = file_sha256(dest_path)
 
@@ -400,7 +430,8 @@ def recover_pending_move():
         d_state = "before" if d_before else ("after" if d_cur == dest_after_hash else "other")
 
         # Never overwrite a file whose current bytes do not match the expected
-        # pre-move state recorded when this transaction began.
+        # pre-move state recorded when this transaction began, and never rewrite
+        # a shared external .ics file during recovery.
         if d_state == "before" and s_state != "after":
             # Crash happened before destination was written; neither file needs changes.
             remove_move_journal()
@@ -410,8 +441,14 @@ def recover_pending_move():
             remove_move_journal()
             return
         if s_state == "before" and d_state == "after":
-            # Crash happened strictly between writing dest and updating source, and
-            # neither file was modified externally: complete only the source update.
+            if not source_managed:
+                raise Failure(
+                    "An interrupted calendar move involves a shared calendar file (%s); "
+                    "automatic recovery was skipped to avoid overwriting external edits. "
+                    "Check both calendars and remove %s once resolved." % (source_path, jp)
+                )
+            # Crash happened strictly between writing dest and updating a plugin-managed
+            # source under store_lock(): complete only the source update.
             new_source_bytes = _read_payload_bytes(move_payload_path("source"))
             if new_source_bytes is None or bytes_sha256(new_source_bytes) != source_after_hash:
                 raise Failure("A previous calendar move journal payload is incomplete or corrupted; check %s." % jp)
@@ -1376,9 +1413,13 @@ def edit(groups, r):
             dest_before_hash = bytes_sha256(dest_raw_bytes) if dest_existed else None
             dest_after_hash = text_sha256(new_dest_text)
 
+            source_managed = not group.get("path") and is_managed_path(source_path)
+            dest_managed = not dest.get("path") and is_managed_path(dest_path)
+
             write_move_journal(
                 source_path, dest_path, new_source_text, dest_existed,
                 source_before_hash, source_after_hash, dest_before_hash, dest_after_hash,
+                source_managed=source_managed,
             )
             try:
                 atomic_write(dest_path, new_dest_text)
@@ -1388,7 +1429,13 @@ def edit(groups, r):
             try:
                 atomic_write(source_path, new_source_text)
             except (Failure, OSError):
-                # Only roll back destination if no external app modified it since our write.
+                if not dest_managed:
+                    raise Failure(
+                        "Could not finish moving event because the source calendar could not be updated; "
+                        "destination %s is a shared calendar file so automatic rollback was skipped. "
+                        "Check both calendars and remove %s once resolved." % (dest_path, move_journal_path())
+                    ) from None
+                # Destination is plugin-managed under store_lock(); verify its hash before restoring.
                 if file_sha256(dest_path) != dest_after_hash:
                     raise Failure("Could not move event: source failed and destination was modified externally; refusing to overwrite destination.") from None
                 try:
