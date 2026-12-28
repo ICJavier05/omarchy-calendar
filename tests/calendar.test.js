@@ -280,23 +280,25 @@ test("next mode falls back to today's next event", function() {
   assert.deepStrictEqual(Hey.barSelection("off", [e], [e], e.startMs - 60000, 15), [])
 })
 
-test("long titles are cut to fit the bar", function() {
+test("long titles are middle-truncated to fit the bar", function() {
   var e = timed(1, "A very long meeting title that goes on and on", 2026, 9, 28, 13, 0, 30)
-  var label = Hey.barEventLabel(e, e.startMs - 60000, true)
-  assert.strictEqual(label, "A very long… · in 1m")
-  assert.strictEqual(Hey.barEventLabel(e, e.startMs - 60000, true, true), "A very long…")
+  assert.strictEqual(Hey.barEventLabel(e, e.startMs - 60000, true), "A very l…on · in 1m")
+  assert.strictEqual(Hey.barEventLabel(e, e.startMs - 60000, true, true), "A very l…on")
+  // Preserves distinguishing suffixes like v1
+  var versioned = timed(4, "ejemploejemploejemplov1", 2026, 9, 28, 13, 0, 30)
+  assert.strictEqual(Hey.barEventLabel(versioned, versioned.startMs - 60000, true, true), "ejemploe…ov1")
   // Hover tooltip limit preserves longer titles
   assert.strictEqual(
     Hey.barEventLabel(e, e.startMs - 60000, true, false, Hey.tooltipTitleLimit),
     "A very long meeting title that goes on and on · in 1m"
   )
-  // Trailing spaces before the ellipsis are trimmed, and surrogate pairs are not split
-  var spaced = timed(2, "Reunión de equipo", 2026, 9, 28, 13, 0, 30)
-  assert.strictEqual(Hey.barEventLabel(spaced, spaced.startMs - 60000, true, true), "Reunión de…")
-  var emoji = timed(3, "🎉🎉🎉🎉🎉🎉🎉🎉", 2026, 9, 28, 13, 0, 30)
+  // Spaces around the ellipsis are trimmed, and surrogate pairs are not split on either end
+  var spaced = timed(2, "Entrega final v1", 2026, 9, 28, 13, 0, 30)
+  assert.strictEqual(Hey.barEventLabel(spaced, spaced.startMs - 60000, true, true), "Entrega…v1")
+  var emoji = timed(3, "a🎉🎉🎉🎉🎉🎉🎉🎉", 2026, 9, 28, 13, 0, 30)
   var emojiCut = Hey.barEventLabel(emoji, emoji.startMs - 60000, true, true)
-  assert.strictEqual(emojiCut, "🎉🎉🎉🎉🎉…")
-  assert.ok(!/[\ud800-\udbff]…$/.test(emojiCut))
+  assert.strictEqual(emojiCut, "a🎉🎉🎉…🎉")
+  assert.ok(!/[\ud800-\udbff]…/.test(emojiCut) && !/…[\udc00-\udfff]/.test(emojiCut))
 })
 
 // ---- Standard shapes any backend prints

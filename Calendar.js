@@ -970,9 +970,19 @@ var tooltipTitleLimit = 60
 function truncateBarTitle(text, limit) {
   var title = String(text || "")
   if (!(limit > 0) || title.length <= limit) return title
-  var cut = limit - 1
-  if (cut > 0 && title.charCodeAt(cut - 1) >= 0xd800 && title.charCodeAt(cut - 1) <= 0xdbff) cut--
-  return title.substr(0, cut).replace(/\s+$/, "") + "…"
+  if (limit <= 4) {
+    var end = limit - 1
+    if (end > 0 && title.charCodeAt(end - 1) >= 0xd800 && title.charCodeAt(end - 1) <= 0xdbff) end--
+    return title.substr(0, end).replace(/\s+$/, "") + "…"
+  }
+  var tailLen = Math.min(4, Math.max(2, Math.floor((limit - 1) / 3)))
+  var headEnd = limit - 1 - tailLen
+  var tailStart = title.length - tailLen
+  if (headEnd > 0 && title.charCodeAt(headEnd - 1) >= 0xd800 && title.charCodeAt(headEnd - 1) <= 0xdbff) headEnd--
+  if (tailStart < title.length && title.charCodeAt(tailStart) >= 0xdc00 && title.charCodeAt(tailStart) <= 0xdfff) tailStart++
+  var head = title.substr(0, headEnd).replace(/\s+$/, "")
+  var tail = title.substr(tailStart).replace(/^\s+/, "")
+  return head + "…" + tail
 }
 
 function barEventLabel(event, nowMs, hour24, titleOnly, titleLimit) {
