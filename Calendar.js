@@ -964,12 +964,21 @@ function dayWord(key, todayKey) {
   return date.getDate() + " " + SHORT_MONTHS[date.getMonth()]
 }
 
-var barTitleLimit = 28
+var barTitleLimit = 12
+var tooltipTitleLimit = 60
 
-function barEventLabel(event, nowMs, hour24, titleOnly) {
+function truncateBarTitle(text, limit) {
+  var title = String(text || "")
+  if (!(limit > 0) || title.length <= limit) return title
+  var cut = limit - 1
+  if (cut > 0 && title.charCodeAt(cut - 1) >= 0xd800 && title.charCodeAt(cut - 1) <= 0xdbff) cut--
+  return title.substr(0, cut).replace(/\s+$/, "") + "…"
+}
+
+function barEventLabel(event, nowMs, hour24, titleOnly, titleLimit) {
   if (!event) return ""
-  var title = String(event.title || "")
-  if (title.length > barTitleLimit) title = title.substr(0, barTitleLimit - 1).replace(/\s+$/, "") + "…"
+  var limit = titleLimit === undefined ? barTitleLimit : titleLimit
+  var title = truncateBarTitle(event.title, limit)
   if (titleOnly) return title
   var when = barWhen(event, nowMs, hour24)
   return when === "" ? title : title + " · " + when
@@ -1828,6 +1837,8 @@ if (typeof module !== "undefined") {
     normalizedAlertLead: normalizedAlertLead,
     imminentEvent: imminentEvent,
     barWhen: barWhen,
+    barTitleLimit: barTitleLimit,
+    tooltipTitleLimit: tooltipTitleLimit,
     barEventLabel: barEventLabel,
     barWindowStart: barWindowStart,
     barEvents: barEvents,

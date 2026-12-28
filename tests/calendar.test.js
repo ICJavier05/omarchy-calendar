@@ -282,7 +282,21 @@ test("next mode falls back to today's next event", function() {
 
 test("long titles are cut to fit the bar", function() {
   var e = timed(1, "A very long meeting title that goes on and on", 2026, 9, 28, 13, 0, 30)
-  assert.ok(Hey.barEventLabel(e, e.startMs - 60000, true).indexOf("…") !== -1)
+  var label = Hey.barEventLabel(e, e.startMs - 60000, true)
+  assert.strictEqual(label, "A very long… · in 1m")
+  assert.strictEqual(Hey.barEventLabel(e, e.startMs - 60000, true, true), "A very long…")
+  // Hover tooltip limit preserves longer titles
+  assert.strictEqual(
+    Hey.barEventLabel(e, e.startMs - 60000, true, false, Hey.tooltipTitleLimit),
+    "A very long meeting title that goes on and on · in 1m"
+  )
+  // Trailing spaces before the ellipsis are trimmed, and surrogate pairs are not split
+  var spaced = timed(2, "Reunión de equipo", 2026, 9, 28, 13, 0, 30)
+  assert.strictEqual(Hey.barEventLabel(spaced, spaced.startMs - 60000, true, true), "Reunión de…")
+  var emoji = timed(3, "🎉🎉🎉🎉🎉🎉🎉🎉", 2026, 9, 28, 13, 0, 30)
+  var emojiCut = Hey.barEventLabel(emoji, emoji.startMs - 60000, true, true)
+  assert.strictEqual(emojiCut, "🎉🎉🎉🎉🎉…")
+  assert.ok(!/[\ud800-\udbff]…$/.test(emojiCut))
 })
 
 // ---- Standard shapes any backend prints

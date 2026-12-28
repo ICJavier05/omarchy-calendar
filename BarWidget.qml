@@ -729,7 +729,7 @@ BarWidget {
       if (root.shownEvents.length > 0) {
         var lines = []
         for (var i = 0; i < root.shownEvents.length && i < 8; i++)
-          lines.push(Cal.barEventLabel(root.shownEvents[i], root.displayDate.getTime(), root.hour24))
+          lines.push(Cal.barEventLabel(root.shownEvents[i], root.displayDate.getTime(), root.hour24, false, Cal.tooltipTitleLimit))
         return lines.join("\n")
       }
       if (root.alerting) {
